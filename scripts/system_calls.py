@@ -39,7 +39,8 @@ MEMORY_AND_LOCKS = {"mmap", "munmap", "mremap", "madvise", "futex"}
 # Before a program's own code, and after it: the system starts a process or a thread, and ends it
 START_AND_END = {"execve", "sysinfo", "getrlimit", "prlimit64", "rt_sigprocmask", "rt_sigaction", "exit_group", "exit",
                  "sigaltstack", "arch_prctl", "set_tid_address", "set_robust_list", "rseq", "gettid", "sched_yield"}
-# A server's first thread opens the port and starts the workers. This part is stated in the source, not proved.
+# A server's first thread opens the port and starts the other workers, and then becomes the last worker itself. The part
+# before its first accept4 is stated in the source, not proved.
 SET_UP = {"socket", "setsockopt", "bind", "listen", "clone", "clone3", "getrandom", "mprotect"}
 
 NAME = re.compile(r"^(\d+)\s+(?:<\.\.\. )?([a-z_][a-z0-9_]*)")
@@ -75,7 +76,7 @@ def calls(name: str) -> tuple[set[str], set[str], list[str]]:
     """The program's own calls, a server's set-up calls, and the lines that its list does not allow."""
     own, set_up, wrong = set(), set(), []
     for path in trace(name):
-        first = None
+        first, starting = None, name in SERVERS
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             if not (m := NAME.match(line)):
                 continue
@@ -83,7 +84,9 @@ def calls(name: str) -> tuple[set[str], set[str], list[str]]:
             first = first or thread
             if call in MEMORY_AND_LOCKS | START_AND_END:
                 continue
-            if name in SERVERS and thread == first:
+            if starting and thread == first:
+                starting = call != "accept4"
+            if starting and thread == first:
                 set_up.add(call)
                 if call not in SET_UP:
                     wrong.append(line)

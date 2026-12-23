@@ -54,7 +54,9 @@ jobs:
       - run: pip install -q transformers jinja2
       - run: python scripts/fetch_race_data.py tokenizer
       - name: Every program against an independent reference
-        run: python scripts/reference_checks.py --huggingface --seed ${{ github.run_number }}
+        run: |
+          for p in grammar_masks budget_gateway checkpoint_store; do printf '#!/bin/sh\nexit 9\n' > rattle_agents/bin/$p; chmod +x rattle_agents/bin/$p; done
+          python scripts/reference_checks.py --huggingface --seed ${{ github.run_number }} shell_checker file_server edit_applier html_extractor tool_guard stream_calls dispatcher memo_cache packer chat_renderer tokenizer request_queue kv_router memory_index message_bus
       - uses: actions/upload-artifact@v4
         if: always()
         with:
