@@ -25,7 +25,7 @@ Each part was then raced against the tools that teams use today.**
 
 ## Why this exists
 
-An AI agent works through small programs. They open its files, run its commands, count its tokens and hold its budget, and each one meets input that nobody planned for. In 2025 the reference [file server for agents](https://github.com/advisories/GHSA-hc55-p739-j48w) could be led out of its folder by another folder whose name began the same way. A popular [coding agent](https://github.com/advisories/GHSA-x5gv-jw7f-j6xj) could be led to read a file and send it over the network without asking first.
+An AI agent works through small programs. They open its files, run its commands, count its tokens and guard its budget, and each one meets input that nobody planned for. In 2025 the reference [file server for agents](https://github.com/advisories/GHSA-hc55-p739-j48w) could be led out of its folder by another folder whose name began the same way. A popular [coding agent](https://github.com/advisories/GHSA-x5gv-jw7f-j6xj) could be led to read a file and send it over the network without asking first.
 
 A test tries some inputs, and an attacker looks for the rest. [Rattle](https://github.com/anthropics/rattle), which Anthropic released in December 2026, is a language close to Rust in which the code carries promises, and a normal build succeeds only when each promise is proved for every input. This repository uses it for eighteen programs that agents depend on, from a check on shell commands to a message bus. All of them run, all of them can be called from Python, and each one comes with the race that shows where it wins and where it does not.
 
@@ -37,10 +37,11 @@ A test tries some inputs, and an attacker looks for the rest. [Rattle](https://g
 | | |
 |---|---|
 | **What you get** | eighteen programs for x86-64 Linux, a Python client for all of them that installs nothing, and the source, proofs, tests and races |
-| **Proved for all eighteen** | no input can crash them, short of running out of memory or stack, and they make only the system calls on their list |
+| **Proved for all eighteen** | no input can crash them, short of running out of memory or stack, and they make only the system calls on their list. For the seven servers, this covers the loop that answers requests |
 | **Proved on top, for five** | the edit applier's full contract, the gateway's cap, the queue's and the bus's counts, and the order of the store's calls |
 | **Size** | 12,240 lines of Rattle and 2,213 lines of proof, about 18 for every hundred |
-| **Do the proofs bite?** | 67 bugs were planted and all 67 were refused, while 5 harmless edits still proved |
+| **Planted bugs** | 67 were put into the programs, and the checker refused all 67. 5 harmless edits still proved |
+| **Reproducible** | a build from the source gives the same eighteen programs, byte for byte, and GitHub repeats it together with every proof |
 | **Races** | ahead in 13, level in 1, a trade-off in 2, behind in 2 |
 | **Predictions** | written down and sealed by sha256 before the races, and [every miss is listed](predictions/README.md) |
 
@@ -141,7 +142,7 @@ Some of these wins come from the design, not from the language. The checkpoint s
 
 ## What is proved, and what is tested
 
-Rattle checks three kinds of promise in this repository, and none of them is "the program is correct".
+None of these proofs says that a program is correct. This is what they do say, and for which programs:
 
 | Promise | Which programs |
 |---|---|
@@ -172,10 +173,13 @@ pub fn settle(&mut self, amount: u64, cost: u64) -> u64
 }
 ```
 
-Take out the line that frees the reservation, and the build stops. The checker answers with numbers that break the rule: a cap of 3, 3 reserved, and 1 more charged makes 4.
+Take out the line that frees the reservation, and the build stops. The checker answers with numbers that break the rule: under a cap of 3, with 3 still reserved, charging 1 makes 4. This is its answer, shortened:
 
 ```text
-[refusal: this output comes from the next run]
+error: `impl-Budget-settle` has goals that its tactic doesn't prove
+      -- the invariant of `Budget` is ⟦within : spent + reserved ≤ cap⟧
+      -- at `known.args.self.old.reserved` = `3`, `known.args.self.old.cap` = `3`,
+         `known.args.self.old.spent` = `0`, `known.if-cost-held.charged` = `1`
 ```
 
 <div align="center"><img src="docs/images/promise.gif" width="760" alt="The rule spent plus reserved at most cap, checked for every budget at once, and a planted bug refused with a counterexample"></div>
@@ -184,7 +188,7 @@ The list of calls is the promise that agents can use most. Nine of the eighteen 
 
 <div align="center"><img src="docs/images/calls.gif" width="760" alt="A program and the system calls it may make, with a planted write to another output refused"></div>
 
-**What is only tested:** that the answers are right, how fast they come, how much memory they take, and what a disk holds after a power cut. An independent reference written in Python answers the same random requests in [scripts/reference_checks.py](scripts/reference_checks.py). The proofs also rest on Rattle itself: its checker, its compiler's front end and its model of Linux are trusted. [docs/proofs.md](docs/proofs.md) goes through the promises of each program, the calls on its list and what the proofs cost.
+**What is only tested:** that the answers are right (for the edit applier this is proved), how fast they come, how much memory they take, and what a disk holds after a power cut. An independent reference written in Python answers the same random requests in [scripts/reference_checks.py](scripts/reference_checks.py). The proofs also rest on Rattle itself: its checker, its compiler's front end and its model of Linux are trusted. [docs/proofs.md](docs/proofs.md) goes through the promises of each program, the calls on its list and what the proofs cost.
 
 <div align="center"><img src="docs/images/proofs.png" width="760" alt="Lines of code and lines of proof for each of the eighteen programs"></div>
 
@@ -193,32 +197,31 @@ The list of calls is the promise that agents can use most. Nine of the eighteen 
 One turn of an agent, from the question to the saved state. Each box is one of the programs, coloured by its family.
 
 ```mermaid
-flowchart LR
-    ask(["a question"]) --> memory["Keyword memory"]
+flowchart TB
+    ask(["a question"]) --> memory["Keyword memory"] --> prompt
 
     subgraph prompt["build the prompt"]
+        direction LR
         packer["Context packer"] --> renderer["Chat renderer"] --> tokenizer["Tokenizer"]
     end
     subgraph serving["reach the model"]
+        direction LR
         queue["Fair queue"] --> gateway["Spending gateway"] --> router["Cache-aware router"]
     end
     subgraph calls["handle its calls"]
+        direction LR
         parser["Streaming parser"] --> cache["Result cache"] --> dispatcher["Dispatcher"]
     end
-    subgraph tools["touch the world"]
+    subgraph world["touch the world"]
+        direction LR
         shell["Shell checker"] ~~~ files["File server"] ~~~ edit["Edit applier"] ~~~ page["Page extractor"]
     end
 
-    memory --> packer
-    tokenizer --> queue
-    router --> model{{"the model"}}
+    prompt --> serving --> model{{"the model"}}
     masks["Grammar masks"] -. "tokens it may write" .-> model
-    model --> parser
-    dispatcher --> tools
-    tools --> scanner["Secret scanner"]
-    scanner -- "the next turn" --> packer
-    model -- "the turn ends" --> store["Checkpoint store"]
-    store --> bus["Message bus"]
+    model --> calls --> world --> scanner["Secret scanner"]
+    scanner -- "the next turn" --> prompt
+    model -- "the turn ends" --> store["Checkpoint store"] --> bus["Message bus"]
 
     classDef tools fill:#1e40af,stroke:#1e40af,color:#ffffff
     classDef calls fill:#0e7490,stroke:#0e7490,color:#ffffff
@@ -478,10 +481,28 @@ Agents that work together have to hear each other, also when one of them is slow
 | The races come out the same | `python3 scripts/race.py setup` then `python3 scripts/race.py run` | [see each race](docs/races.md) |
 | Rattle's compiler against rustc on the same source | `scripts/compare_with_rustc.sh` | rustup |
 
-The first three run on GitHub at every push, and the proofs run whenever a program changes. This is what the last proof run printed on a machine with [proofs_cpus: this output comes from the next run] processors, where the first build also checks Rattle's own library:
+The first three run on GitHub at every push, and the proofs run whenever a program changes. This is what the last proof run printed on a machine with 2 processors, where the first build also checks Rattle's own library:
 
 ```text
-[proofs: this output comes from the next run]
+service              seconds  result
+budget_gateway        1447.1  proved, and the same program as the recorded one
+chat_renderer           45.6  proved, and the same program as the recorded one
+checkpoint_store         8.2  proved, and the same program as the recorded one
+dispatcher              15.4  proved, and the same program as the recorded one
+edit_applier             9.0  proved, and the same program as the recorded one
+file_server             20.9  proved, and the same program as the recorded one
+grammar_masks           15.2  proved, and the same program as the recorded one
+html_extractor          12.2  proved, and the same program as the recorded one
+kv_router               12.0  proved, and the same program as the recorded one
+memo_cache              15.5  proved, and the same program as the recorded one
+memory_index            14.8  proved, and the same program as the recorded one
+message_bus             11.5  proved, and the same program as the recorded one
+packer                  13.4  proved, and the same program as the recorded one
+request_queue           12.2  proved, and the same program as the recorded one
+shell_checker           25.2  proved, and the same program as the recorded one
+stream_calls             9.1  proved, and the same program as the recorded one
+tokenizer               12.4  proved, and the same program as the recorded one
+tool_guard               8.8  proved, and the same program as the recorded one
 ```
 
 `scripts/get_rattle.sh` fetches a compiler that was built from Rattle's sources, and `--bootstrap` builds it on your machine instead, which takes hours and 32 GiB of memory.
@@ -494,7 +515,7 @@ python3 scripts/race.py setup packer kv_router        # the rivals, at the versi
 python3 scripts/race.py run packer kv_router          # results go to work/races/
 ```
 
-The races ran on two rented Linux machines with an AMD EPYC 7763 and an Intel Xeon Gold 6338N. Times depend on the machine, so compare the ratios. The shell checker's 52,310 commands and the applier's 14,472 recorded edits came from recorded agent runs that are not published here, so those two counts cannot be repeated from this repository.
+The races ran on two Linux machines, with an AMD EPYC 7763 and an Intel Xeon Gold 6338N. Times depend on the machine, so compare the ratios. Two counts cannot be repeated from here, because the recorded agent runs behind them are not published, and [docs/races.md](docs/races.md) names them.
 
 ## The sealed predictions
 
@@ -552,6 +573,6 @@ rattle-agents/
 
 ## Acknowledgements and license
 
-The language, its library and its compiler are [Rattle](https://github.com/anthropics/rattle), by Anthropic. The checkpoint store is adapted from two of Rattle's own examples. The tokenizer's table is built from the files of [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B). This project is not affiliated with either team.
+The language, its library and its compiler are [Rattle](https://github.com/anthropics/rattle), by Anthropic. The checkpoint store is adapted from Rattle's own test programs. The tokenizer's table is built from the files of [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B). This project is not affiliated with either team.
 
 The code is under the [MIT license](LICENSE). The programs are linked with Rattle's library, which is under Apache-2.0, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the rest.

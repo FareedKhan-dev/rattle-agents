@@ -30,7 +30,7 @@ Fourteen rules are all it knows, so a secret of another shape passes.
 
 The program is 377 lines of Rattle, and its proofs are 82 more.
 
-## What is tested
+## What is tested and measured
 
 - That its findings are the right ones: Python's `re` finds the same, byte for byte.
 - That its time grows in step with the length of the text.
@@ -49,11 +49,12 @@ then per finding the rule (one byte), the start and the end (8 bytes each). A ma
 ## Check it yourself
 
 ```bash
-scripts/prove.sh tool_guard                              # check its proofs and build it again
-python3 scripts/planted_bugs.py tool_guard               # plant the bugs below, one at a time
-python3 scripts/system_calls.py tool_guard               # watch its system calls with strace
+scripts/prove.sh tool_guard                     # check its proofs and build it again
+python3 scripts/planted_bugs.py tool_guard      # plant the bugs below, one at a time
+python3 scripts/system_calls.py tool_guard      # watch its system calls with strace
 python3 scripts/reference_checks.py tool_guard  # random work against a reference in Python
-python3 scripts/race.py run tool_guard                    # race it again, after `race.py setup tool_guard`
+python3 scripts/race.py setup tool_guard        # fetch what its race needs
+python3 scripts/race.py run tool_guard          # race it again
 ```
 
 | Planted in the source | What Rattle said |

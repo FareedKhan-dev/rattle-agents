@@ -32,7 +32,7 @@ It matches words, not meanings, and it keeps nothing on disk.
 
 The program is 472 lines of Rattle, and its proofs are 78 more.
 
-## What is tested
+## What is tested and measured
 
 - That its top ten are the ones that scoring every note gives.
 
@@ -54,11 +54,12 @@ Arguments: `memory_index PORT WORKERS MAX_MEMORIES`.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh memory_index                              # check its proofs and build it again
-python3 scripts/planted_bugs.py memory_index               # plant the bugs below, one at a time
-python3 scripts/system_calls.py memory_index               # watch its system calls with strace
+scripts/prove.sh memory_index                     # check its proofs and build it again
+python3 scripts/planted_bugs.py memory_index      # plant the bugs below, one at a time
+python3 scripts/system_calls.py memory_index      # watch its system calls with strace
 python3 scripts/reference_checks.py memory_index  # random work against a reference in Python
-python3 scripts/race.py run memory_index                    # race it again, after `race.py setup memory_index`
+python3 scripts/race.py setup memory_index        # fetch what its race needs
+python3 scripts/race.py run memory_index          # race it again
 ```
 
 | Planted in the source | What Rattle said |

@@ -34,7 +34,7 @@ The budget counts bytes, not tokens, and the model no longer sees all of an old 
 
 The program is 688 lines of Rattle, and its proofs are 143 more.
 
-## What is tested
+## What is tested and measured
 
 - That the packed text fits the budget whenever shortening tool outputs can make it fit.
 - That the text before the cutoff stays the same while the cutoff stays.
@@ -60,11 +60,12 @@ is read.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh packer                              # check its proofs and build it again
-python3 scripts/planted_bugs.py packer               # plant the bugs below, one at a time
-python3 scripts/system_calls.py packer               # watch its system calls with strace
+scripts/prove.sh packer                     # check its proofs and build it again
+python3 scripts/planted_bugs.py packer      # plant the bugs below, one at a time
+python3 scripts/system_calls.py packer      # watch its system calls with strace
 python3 scripts/reference_checks.py packer  # random work against a reference in Python
-python3 scripts/race.py run packer                    # race it again, after `race.py setup packer`
+python3 scripts/race.py setup packer        # fetch what its race needs
+python3 scripts/race.py run packer          # race it again
 ```
 
 | Planted in the source | What Rattle said |

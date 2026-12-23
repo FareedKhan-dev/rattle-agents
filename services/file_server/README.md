@@ -35,7 +35,7 @@ That the kernel keeps every path inside is tested, not proved. It needs Linux 5.
 
 The program is 1,357 lines of Rattle, and its proofs are 126 more.
 
-## What is tested
+## What is tested and measured
 
 - Every open after the first starts from the workspace's own descriptor, with `RESOLVE_BENEATH` and `RESOLVE_NO_MAGICLINKS`.
 - 3,000 random operations agree with what is on the disk, and all 26 escapes are refused.
@@ -56,11 +56,12 @@ server's names and arguments: `read_text_file` (and its old name `read_file`), `
 ## Check it yourself
 
 ```bash
-scripts/prove.sh file_server                              # check its proofs and build it again
-python3 scripts/planted_bugs.py file_server               # plant the bugs below, one at a time
-python3 scripts/system_calls.py file_server               # watch its system calls with strace
+scripts/prove.sh file_server                     # check its proofs and build it again
+python3 scripts/planted_bugs.py file_server      # plant the bugs below, one at a time
+python3 scripts/system_calls.py file_server      # watch its system calls with strace
 python3 scripts/reference_checks.py file_server  # random work against a reference in Python
-python3 scripts/race.py run file_server                    # race it again, after `race.py setup file_server`
+python3 scripts/race.py setup file_server        # fetch what its race needs
+python3 scripts/race.py run file_server          # race it again
 ```
 
 | Planted in the source | What Rattle said |

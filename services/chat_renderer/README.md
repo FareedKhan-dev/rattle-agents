@@ -33,7 +33,7 @@ It writes the chat format of Qwen3.5, for messages of text.
 
 The program is 932 lines of Rattle, and its proofs are 156 more.
 
-## What is tested
+## What is tested and measured
 
 - That no text from a message becomes a control token.
 - That ordinary chats give the ids that Hugging Face gives.
@@ -57,11 +57,12 @@ gets the framed reply `B`, and the service stops.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh chat_renderer                              # check its proofs and build it again
-python3 scripts/planted_bugs.py chat_renderer               # plant the bugs below, one at a time
-python3 scripts/system_calls.py chat_renderer               # watch its system calls with strace
-python3 scripts/reference_checks.py --huggingface chat_renderer     # random work against a reference in Python
-python3 scripts/race.py run chat_renderer                    # race it again, after `race.py setup chat_renderer`
+scripts/prove.sh chat_renderer                                   # check its proofs and build it again
+python3 scripts/planted_bugs.py chat_renderer                    # plant the bugs below, one at a time
+python3 scripts/system_calls.py chat_renderer                    # watch its system calls with strace
+python3 scripts/reference_checks.py --huggingface chat_renderer  # random work against a reference in Python
+python3 scripts/race.py setup chat_renderer                      # fetch what its race needs
+python3 scripts/race.py run chat_renderer                        # race it again
 ```
 
 | Planted in the source | What Rattle said |

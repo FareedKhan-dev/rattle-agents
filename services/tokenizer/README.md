@@ -34,7 +34,7 @@ It is the tokenizer of Qwen3.5. Another model needs its own table and its own ru
 
 The program is 433 lines of Rattle, and its proofs are 84 more.
 
-## What is tested
+## What is tested and measured
 
 - That its ids equal Hugging Face's, for whole texts and after every addition.
 
@@ -62,11 +62,12 @@ length past the cap gets the framed reply `B`, and the service stops.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh tokenizer                              # check its proofs and build it again
-python3 scripts/planted_bugs.py tokenizer               # plant the bugs below, one at a time
-python3 scripts/system_calls.py tokenizer               # watch its system calls with strace
-python3 scripts/reference_checks.py --huggingface tokenizer     # random work against a reference in Python
-python3 scripts/race.py run tokenizer                    # race it again, after `race.py setup tokenizer`
+scripts/prove.sh tokenizer                                   # check its proofs and build it again
+python3 scripts/planted_bugs.py tokenizer                    # plant the bugs below, one at a time
+python3 scripts/system_calls.py tokenizer                    # watch its system calls with strace
+python3 scripts/reference_checks.py --huggingface tokenizer  # random work against a reference in Python
+python3 scripts/race.py setup tokenizer                      # fetch what its race needs
+python3 scripts/race.py run tokenizer                        # race it again
 ```
 
 | Planted in the source | What Rattle said |

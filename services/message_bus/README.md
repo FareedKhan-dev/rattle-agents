@@ -33,7 +33,7 @@ It keeps nothing on disk, and a full bus refuses new messages.
 
 The program is 405 lines of Rattle, and its proofs are 54 more.
 
-## What is tested
+## What is tested and measured
 
 - That a read from a number gives the messages with that number and after it, in order.
 - It takes 118,299 messages a second, against 75,396 for Redis under the same load.
@@ -57,11 +57,12 @@ Arguments: `message_bus PORT WORKERS CHANNELS MAX_BYTES`.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh message_bus                              # check its proofs and build it again
-python3 scripts/planted_bugs.py message_bus               # plant the bugs below, one at a time
-python3 scripts/system_calls.py message_bus               # watch its system calls with strace
+scripts/prove.sh message_bus                     # check its proofs and build it again
+python3 scripts/planted_bugs.py message_bus      # plant the bugs below, one at a time
+python3 scripts/system_calls.py message_bus      # watch its system calls with strace
 python3 scripts/reference_checks.py message_bus  # random work against a reference in Python
-python3 scripts/race.py run message_bus                    # race it again, after `race.py setup message_bus`
+python3 scripts/race.py setup message_bus        # fetch what its race needs
+python3 scripts/race.py run message_bus          # race it again
 ```
 
 | Planted in the source | What Rattle said |

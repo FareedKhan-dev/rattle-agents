@@ -33,7 +33,7 @@ The lower score comes mostly from extra lines that it keeps.
 
 The program is 1,004 lines of Rattle, and its proofs are 150 more.
 
-## What is tested
+## What is tested and measured
 
 - Its text against the benchmark's own, and its time.
 - Odd bytes, pages cut in the middle, and deep nesting.
@@ -53,11 +53,12 @@ framed reply `B`, and the service stops.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh html_extractor                              # check its proofs and build it again
-python3 scripts/planted_bugs.py html_extractor               # plant the bugs below, one at a time
-python3 scripts/system_calls.py html_extractor               # watch its system calls with strace
+scripts/prove.sh html_extractor                     # check its proofs and build it again
+python3 scripts/planted_bugs.py html_extractor      # plant the bugs below, one at a time
+python3 scripts/system_calls.py html_extractor      # watch its system calls with strace
 python3 scripts/reference_checks.py html_extractor  # random work against a reference in Python
-python3 scripts/race.py run html_extractor                    # race it again, after `race.py setup html_extractor`
+python3 scripts/race.py setup html_extractor        # fetch what its race needs
+python3 scripts/race.py run html_extractor          # race it again
 ```
 
 | Planted in the source | What Rattle said |

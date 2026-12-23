@@ -31,7 +31,7 @@ Use it only for calls whose answer cannot change. A question takes 56.8 µs over
 
 The program is 594 lines of Rattle, and its proofs are 88 more.
 
-## What is tested
+## What is tested and measured
 
 - That a hit is never another call's result: the whole canonical text is compared, with numbers as exact decimals.
 - In one of our research agents, 45.2% of 2,281 calls repeated an earlier one.
@@ -54,11 +54,12 @@ Arguments: `memo_cache PORT WORKERS MAX_BYTES`.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh memo_cache                              # check its proofs and build it again
-python3 scripts/planted_bugs.py memo_cache               # plant the bugs below, one at a time
-python3 scripts/system_calls.py memo_cache               # watch its system calls with strace
+scripts/prove.sh memo_cache                     # check its proofs and build it again
+python3 scripts/planted_bugs.py memo_cache      # plant the bugs below, one at a time
+python3 scripts/system_calls.py memo_cache      # watch its system calls with strace
 python3 scripts/reference_checks.py memo_cache  # random work against a reference in Python
-python3 scripts/race.py run memo_cache                    # race it again, after `race.py setup memo_cache`
+python3 scripts/race.py setup memo_cache        # fetch what its race needs
+python3 scripts/race.py run memo_cache          # race it again
 ```
 
 | Planted in the source | What Rattle said |

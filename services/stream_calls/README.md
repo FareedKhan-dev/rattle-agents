@@ -40,7 +40,7 @@ It reads the call format of Qwen3.5. Another format needs its own parser.
 
 The program is 550 lines of Rattle, and its proofs are 64 more.
 
-## What is tested
+## What is tested and measured
 
 - That a stream in pieces gives the same calls as the whole text: 300 generated streams, cut at random points, agree with a second parser in Python.
 - That a call is reported about 0.125 ms after its last byte.
@@ -64,11 +64,12 @@ little-endian offsets:
 ## Check it yourself
 
 ```bash
-scripts/prove.sh stream_calls                              # check its proofs and build it again
-python3 scripts/planted_bugs.py stream_calls               # plant the bugs below, one at a time
-python3 scripts/system_calls.py stream_calls               # watch its system calls with strace
+scripts/prove.sh stream_calls                     # check its proofs and build it again
+python3 scripts/planted_bugs.py stream_calls      # plant the bugs below, one at a time
+python3 scripts/system_calls.py stream_calls      # watch its system calls with strace
 python3 scripts/reference_checks.py stream_calls  # random work against a reference in Python
-python3 scripts/race.py run stream_calls                    # race it again, after `race.py setup stream_calls`
+python3 scripts/race.py setup stream_calls        # fetch what its race needs
+python3 scripts/race.py run stream_calls          # race it again
 ```
 
 | Planted in the source | What Rattle said |

@@ -31,7 +31,7 @@ It learns from hashes alone, one for each block of sixteen tokens, and never see
 
 The program is 351 lines of Rattle, and its proofs are 60 more.
 
-## What is tested
+## What is tested and measured
 
 - That it finds the longest start that a copy was given, and that the busiest copy stays close to an even share: 1.07 times.
 - With caches four times as large, ours reads 81% from them, sticky sessions 91% and round robin 64%.
@@ -55,11 +55,12 @@ Arguments: `kv_router PORT WORKERS REPLICAS MAX_ENTRIES SLACK`.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh kv_router                              # check its proofs and build it again
-python3 scripts/planted_bugs.py kv_router               # plant the bugs below, one at a time
-python3 scripts/system_calls.py kv_router               # watch its system calls with strace
+scripts/prove.sh kv_router                     # check its proofs and build it again
+python3 scripts/planted_bugs.py kv_router      # plant the bugs below, one at a time
+python3 scripts/system_calls.py kv_router      # watch its system calls with strace
 python3 scripts/reference_checks.py kv_router  # random work against a reference in Python
-python3 scripts/race.py run kv_router                    # race it again, after `race.py setup kv_router`
+python3 scripts/race.py setup kv_router        # fetch what its race needs
+python3 scripts/race.py run kv_router          # race it again
 ```
 
 | Planted in the source | What Rattle said |

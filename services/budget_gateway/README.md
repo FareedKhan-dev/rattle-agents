@@ -33,9 +33,9 @@ It charges at most what was reserved. Reserve the most that a call can cost, or 
 
 The program is 366 lines of Rattle, and its proofs are 45 more.
 
-## What is tested
+## What is tested and measured
 
-- That a call is forwarded only after a grant is your code's part.
+- That no budget ends over its cap while 200 agents reserve and settle at once. The gateway only keeps the count. Your code makes the call, and has to wait for the grant.
 - A question takes 5.23 ms at the 99th percentile, against 35.3 for the same protocol in Python.
 
 ## The race
@@ -55,11 +55,12 @@ Arguments: `budget_gateway PORT WORKERS CAP0 CAP1 ...`; budget i gets CAPi.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh budget_gateway                              # check its proofs and build it again
-python3 scripts/planted_bugs.py budget_gateway               # plant the bugs below, one at a time
-python3 scripts/system_calls.py budget_gateway               # watch its system calls with strace
-python3 scripts/reference_checks.py budget_gateway  # random work against a reference in Python
-python3 scripts/race.py run budget_gateway budget_gateway_litellm                    # race it again, after `race.py setup budget_gateway budget_gateway_litellm`
+scripts/prove.sh budget_gateway                                      # check its proofs and build it again
+python3 scripts/planted_bugs.py budget_gateway                       # plant the bugs below, one at a time
+python3 scripts/system_calls.py budget_gateway                       # watch its system calls with strace
+python3 scripts/reference_checks.py budget_gateway                   # random work against a reference in Python
+python3 scripts/race.py setup budget_gateway budget_gateway_litellm  # fetch what its race needs
+python3 scripts/race.py run budget_gateway budget_gateway_litellm    # race it again
 ```
 
 | Planted in the source | What Rattle said |

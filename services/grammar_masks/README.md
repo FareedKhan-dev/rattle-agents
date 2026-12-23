@@ -32,7 +32,7 @@ Parameters are strings, integers, booleans or one of a list of words, in the for
 
 The program is 1,241 lines of Rattle, and its proofs are 154 more.
 
-## What is tested
+## What is tested and measured
 
 - That a mask holds exactly the right tokens: a second implementation in Python gives the same masks.
 - llguidance takes 26.8 µs at the median and 3,128 in its slowest one in a hundred, ours 407.
@@ -61,11 +61,12 @@ the service stops.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh grammar_masks                              # check its proofs and build it again
-python3 scripts/planted_bugs.py grammar_masks               # plant the bugs below, one at a time
-python3 scripts/system_calls.py grammar_masks               # watch its system calls with strace
+scripts/prove.sh grammar_masks                     # check its proofs and build it again
+python3 scripts/planted_bugs.py grammar_masks      # plant the bugs below, one at a time
+python3 scripts/system_calls.py grammar_masks      # watch its system calls with strace
 python3 scripts/reference_checks.py grammar_masks  # random work against a reference in Python
-python3 scripts/race.py run grammar_masks                    # race it again, after `race.py setup grammar_masks`
+python3 scripts/race.py setup grammar_masks        # fetch what its race needs
+python3 scripts/race.py run grammar_masks          # race it again
 ```
 
 | Planted in the source | What Rattle said |

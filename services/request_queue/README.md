@@ -36,7 +36,7 @@ The model server of this race is simulated, and a program is whatever you number
 
 The program is 429 lines of Rattle, and its proofs are 71 more.
 
-## What is tested
+## What is tested and measured
 
 - That the program that has used the least goes first, and that ties go by arrival.
 
@@ -61,11 +61,12 @@ Arguments: `request_queue PORT WORKERS PROGRAMS MAX_WAITING`.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh request_queue                              # check its proofs and build it again
-python3 scripts/planted_bugs.py request_queue               # plant the bugs below, one at a time
-python3 scripts/system_calls.py request_queue               # watch its system calls with strace
+scripts/prove.sh request_queue                     # check its proofs and build it again
+python3 scripts/planted_bugs.py request_queue      # plant the bugs below, one at a time
+python3 scripts/system_calls.py request_queue      # watch its system calls with strace
 python3 scripts/reference_checks.py request_queue  # random work against a reference in Python
-python3 scripts/race.py run request_queue                    # race it again, after `race.py setup request_queue`
+python3 scripts/race.py setup request_queue        # fetch what its race needs
+python3 scripts/race.py run request_queue          # race it again
 ```
 
 | Planted in the source | What Rattle said |

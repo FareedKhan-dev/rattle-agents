@@ -35,7 +35,7 @@ What a disk keeps is tested with a simulator, LazyFS, which cannot test the last
 
 The program is 63 lines of Rattle, and its proofs are 234 more.
 
-## What is tested
+## What is tested and measured
 
 - That it reports a save only after the folder was synced.
 - What is on the disk after a power cut. A save takes 1.74 ms, against 11.96 for the same steps in Python, process start included.
@@ -55,10 +55,11 @@ last record or this one.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh checkpoint_store                              # check its proofs and build it again
-python3 scripts/planted_bugs.py checkpoint_store               # plant the bugs below, one at a time
-python3 scripts/system_calls.py checkpoint_store               # watch its system calls with strace
-python3 scripts/race.py run checkpoint_store                    # race it again, after `race.py setup checkpoint_store`
+scripts/prove.sh checkpoint_store                 # check its proofs and build it again
+python3 scripts/planted_bugs.py checkpoint_store  # plant the bugs below, one at a time
+python3 scripts/system_calls.py checkpoint_store  # watch its system calls with strace
+python3 scripts/race.py setup checkpoint_store    # fetch what its race needs
+python3 scripts/race.py run checkpoint_store      # race it again
 ```
 
 | Planted in the source | What Rattle said |

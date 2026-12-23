@@ -31,7 +31,7 @@ It opens the quotes and wrappers that it knows. An alias in git's settings still
 
 The program is 2,167 lines of Rattle, and its proofs are 464 more.
 
-## What is tested
+## What is tested and measured
 
 - That it finds every program of a line: a second grammar in Python answers the same random lines, and real bash runs the test lines with every program replaced by a stub.
 - Of 52,310 commands that coding agents ran, it could read 99.3% and refused the rest. A decision takes about 4.6 µs.
@@ -53,11 +53,12 @@ read.
 ## Check it yourself
 
 ```bash
-scripts/prove.sh shell_checker                              # check its proofs and build it again
-python3 scripts/planted_bugs.py shell_checker               # plant the bugs below, one at a time
-python3 scripts/system_calls.py shell_checker               # watch its system calls with strace
+scripts/prove.sh shell_checker                     # check its proofs and build it again
+python3 scripts/planted_bugs.py shell_checker      # plant the bugs below, one at a time
+python3 scripts/system_calls.py shell_checker      # watch its system calls with strace
 python3 scripts/reference_checks.py shell_checker  # random work against a reference in Python
-python3 scripts/race.py run shell_checker                    # race it again, after `race.py setup shell_checker`
+python3 scripts/race.py setup shell_checker        # fetch what its race needs
+python3 scripts/race.py run shell_checker          # race it again
 ```
 
 | Planted in the source | What Rattle said |

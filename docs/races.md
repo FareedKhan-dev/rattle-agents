@@ -247,7 +247,7 @@ With three calls the first is ready after 2.19 of 6.08 seconds. Ours reports a c
 | prompt already on the chosen copy, small caches | 22% | 14% | 63% | 44% |
 | the same, with caches four times as large | 64% | 64% | 91% | 81% |
 
-**Mind this.** Sticky sessions won this race. Ours moved a conversation away from a busy copy in about one turn of seven, and each move is read again. It needs no session number, because it goes by the prompt alone.
+**Mind this.** With small caches the shares differ a lot between the three seeds: ours read 22% to 75%, sticky sessions 34% to 83%. Sticky sessions won this race. Ours moved a conversation away from a busy copy in about one turn of seven, and each move is read again. It needs no session number, because it goes by the prompt alone.
 
 **Again.** `python3 scripts/race.py setup kv_router`, then `python3 scripts/race.py run kv_router`.
 

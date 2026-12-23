@@ -34,7 +34,7 @@ It returns the new text and never touches a file, so saving it is your part.
 
 The program is 235 lines of Rattle, and its proofs are 74 more.
 
-## What is tested
+## What is tested and measured
 
 - Reading the request and writing the reply, around the proved `apply`.
 - In 14,472 edits that coding agents made, 557 failed. In 462 the quote was not found, and in 42 it fit more than once.
@@ -55,11 +55,12 @@ The protocol, on standard input and output, for one or more edits:
 ## Check it yourself
 
 ```bash
-scripts/prove.sh edit_applier                              # check its proofs and build it again
-python3 scripts/planted_bugs.py edit_applier               # plant the bugs below, one at a time
-python3 scripts/system_calls.py edit_applier               # watch its system calls with strace
+scripts/prove.sh edit_applier                     # check its proofs and build it again
+python3 scripts/planted_bugs.py edit_applier      # plant the bugs below, one at a time
+python3 scripts/system_calls.py edit_applier      # watch its system calls with strace
 python3 scripts/reference_checks.py edit_applier  # random work against a reference in Python
-python3 scripts/race.py run edit_applier                    # race it again, after `race.py setup edit_applier`
+python3 scripts/race.py setup edit_applier        # fetch what its race needs
+python3 scripts/race.py run edit_applier          # race it again
 ```
 
 | Planted in the source | What Rattle said |
