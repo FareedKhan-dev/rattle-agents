@@ -2,9 +2,9 @@
 //! moment its `</function>` arrives, so the harness can start the tool before the turn ends.
 //!
 //! What the verdict claims:
-//! - the parser is total: every byte is handled in a bounded number of steps, and it never panics on any input;
-//! - its state depends only on the bytes seen, so feeding a stream in pieces reports exactly what feeding it whole
-//!   reports (the bench checks this at many split points against an independent batch parser);
+//! - the parser is total: it ends on every input, and never panics;
+//! - tested, not proved: feeding a stream in pieces reports exactly what feeding it whole reports. The bench checks
+//!   this at many split points against an independent batch parser;
 //! - `main`'s only system calls are reads, writes to standard output, and the heap's own.
 //!
 //! The calls look like Qwen3.5's chat template writes them:

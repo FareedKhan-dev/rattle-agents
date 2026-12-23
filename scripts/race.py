@@ -12,6 +12,7 @@ Times depend on the machine, so compare the ratios. Counts such as lost messages
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import shlex
 import shutil
@@ -121,7 +122,14 @@ def sh(script: str) -> None:
     subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT, check=True)
 
 
+@functools.lru_cache(maxsize=1)
+def fresh_package_lists() -> None:
+    """A machine that was set up a while ago asks for package files that the mirrors no longer have."""
+    sh("sudo apt-get update -q > /dev/null")
+
+
 def apt(*packages: str) -> None:
+    fresh_package_lists()
     sh("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q " + " ".join(packages) + " > /dev/null")
 
 

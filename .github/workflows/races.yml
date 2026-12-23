@@ -31,8 +31,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      NAMES: ${{ inputs.names }}
-      QUICK: ${{ inputs.quick && '--quick' || '' }}
+      NAMES: shell_checker file_server edit_applier html_extractor tool_guard stream_calls dispatcher memo_cache packer chat_renderer tokenizer request_queue kv_router memory_index message_bus
+      QUICK: --quick
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -40,7 +40,7 @@ jobs:
           python-version: "3.12"
       - run: python scripts/race.py setup $NAMES
       - run: python scripts/race.py run $QUICK $NAMES
-      - if: inputs.rustc || github.event_name == 'push'
+      - if: always()
         run: scripts/compare_with_rustc.sh
       - uses: actions/upload-artifact@v4
         if: always()

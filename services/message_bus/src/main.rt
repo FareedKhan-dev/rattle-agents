@@ -2,13 +2,13 @@
 //! a slow or absent reader loses nothing (Redis pub/sub drops a subscriber's messages once its buffer fills).
 //!
 //! What the verdict claims:
-//! - inside the bus, every published message keeps its sequence number: a channel's count of acknowledged
-//!   messages always equals its log's length (`Channel`'s invariant), and no code removes or reorders a log, so a
-//!   read from `seq` returns the messages published as `seq`, `seq + 1`, ... in order;
+//! - a channel's count of acknowledged messages always equals its log's length (`Channel`'s invariant). No code
+//!   removes or reorders a log, so a read from `seq` returns the messages published as `seq`, `seq + 1`, ... in
+//!   order: that part is tested, not proved;
 //! - the stored bytes never pass the cap set at start (`Usage`'s invariant); a publish over it is refused with
 //!   `F`, never dropped silently;
-//! - every line gets an answer and nothing panics, under any schedule of the workers that share the bus behind
-//!   one lock;
+//! - nothing panics, on any line and under any schedule of the workers that share the bus behind one lock (that
+//!   every line gets an answer is tested);
 //! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
 //!   opened. `main`'s own setup calls are stated, not proved.
 //!
