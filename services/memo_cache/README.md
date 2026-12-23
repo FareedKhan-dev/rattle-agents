@@ -27,7 +27,7 @@ Use it only for calls whose answer cannot change. A question takes 56.8 µs over
 ## What is proved
 
 - No input can crash it, short of running out of memory or stack.
-- The stored bytes never pass the cap that was set at the start, for any order of the workers.
+- The counter of stored bytes never passes the cap that was set at the start, for any order of the workers.
 - The loop of every worker makes only these calls: `accept4`, `read`, `sendto` and `close`, besides asking for memory and waiting on locks. It opens no file and starts no program. The calls that open the port at the start are stated in the source, not proved.
 
 The program is 594 lines of Rattle, and its proofs are 88 more.
@@ -35,6 +35,7 @@ The program is 594 lines of Rattle, and its proofs are 88 more.
 ## What is tested and measured
 
 - That a hit is never another call's result: the whole canonical text is compared, with numbers as exact decimals.
+- That the counter of stored bytes matches what is stored.
 - In one of our research agents, 45.2% of 2,281 calls repeated an earlier one.
 
 ## The race

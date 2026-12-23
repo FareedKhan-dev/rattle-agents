@@ -43,7 +43,7 @@ A test tries some inputs, and an attacker looks for the rest. [Rattle](https://g
 | **Planted bugs** | 67 were put into the programs, and the checker refused all 67. 5 harmless edits still proved |
 | **Reproducible** | a build from the source gives the same eighteen programs, byte for byte, and GitHub repeats it together with every proof |
 | **Races** | ahead in 13, level in 1, a trade-off in 2, behind in 2 |
-| **Predictions** | written down and sealed by sha256 before the races, and [every miss is listed](predictions/README.md) |
+| **Predictions** | written down and sealed by sha256 before the races, and [every miss against them is listed](predictions/README.md) |
 
 ## Quickstart
 
@@ -166,9 +166,9 @@ None of these proofs says that a program is correct. This is what they do say, a
 
 | Promise | Which programs |
 |---|---|
-| **It cannot crash, and it makes only the calls on its list.** No input ends it early, short of running out of memory or stack. For the seven servers, the list covers the loop of every worker. | all eighteen |
+| **It cannot crash, and it makes only the calls on its list.** No input can make it panic, short of running out of memory or stack. After a request that breaks the protocol, some programs answer `B` and stop on purpose. For the seven servers, the list covers the loop of every worker. | all eighteen |
 | **Its work on every request ends.** | the nine that only read their input and write their output |
-| **A rule that always holds.** Spent plus reserved never passes a cap. Every request that the queue accepted is waiting, running, done or cancelled. A channel's count equals the length of its log. The store makes its calls in the safe order. | the gateway, the queue, the bus and the store |
+| **A rule that always holds.** Spent plus reserved never passes a cap. The waiting, running, done and cancelled requests always add up to all that the queue accepted. A channel's count equals the length of its log. The store renames its file only after it was synced. | the gateway, the queue, the bus and the store |
 | **A full contract.** Each of its three answers means exactly what it says, for every file, quote and replacement. | the edit applier |
 
 This is the promise at the heart of the spending gateway. The line that starts with `ghost` costs nothing when the program runs. It is a rule that Rattle keeps true for every `Budget` that can ever exist:
@@ -204,11 +204,11 @@ error: `impl-Budget-settle` has goals that its tactic doesn't prove
 
 <div align="center"><img src="docs/images/promise.gif" width="760" alt="The rule spent plus reserved at most cap, checked for every budget at once, and a planted bug refused with a counterexample"></div>
 
-The list of calls is the promise that agents can use most. Nine of the eighteen can only read their input and write to their output, besides asking for memory and waiting on locks. Whatever a web page or a tool output tells such a program, it has no way to open a file or reach the network.
+The list of calls is the promise that agents can use most. Nine of the eighteen can only read what they were started with and write to their output, besides asking for memory and waiting on locks. Whatever a web page or a tool output tells such a program, it has no way to open a file or reach the network.
 
 <div align="center"><img src="docs/images/calls.gif" width="760" alt="A program and the system calls it may make, with a planted write to another output refused"></div>
 
-**What is only tested:** that the answers are right (for the edit applier this is proved), how fast they come, how much memory they take, and what a disk holds after a power cut. An independent reference written in Python answers the same random requests in [scripts/reference_checks.py](scripts/reference_checks.py). The proofs also rest on Rattle itself: its checker, its compiler's front end and its model of Linux are trusted. [docs/proofs.md](docs/proofs.md) goes through the promises of each program, the calls on its list and what the proofs cost.
+**What is only tested:** that the answers are right, how fast they come, how much memory they take, and what a disk holds after a power cut. The one exception is the edit applier. Its `apply` is proved right, so only the code around it, which reads the request and writes the reply, is tested. For sixteen of the programs, an independent reference answers the same random requests in [scripts/reference_checks.py](scripts/reference_checks.py). The proofs also rest on Rattle itself: its checker, its compiler's front end and its model of Linux are trusted. [docs/proofs.md](docs/proofs.md) goes through the promises of each program, the calls on its list and what the proofs cost.
 
 <div align="center"><img src="docs/images/proofs.png" width="760" alt="Lines of code and lines of proof for each of the eighteen programs"></div>
 
@@ -335,7 +335,7 @@ A web page hands an agent its article together with menus, footers and lists of 
 
 <div align="center"><img src="docs/images/scanner.gif" width="780" alt="Three scanners reading the same text for one second: Rattle's build, rustc's build of the same source, and Python's re"></div>
 
-The output of a tool can hold a key that no model should see, or a sentence that was planted to steer it. This scanner looks for fourteen rules in one pass: nine shapes of keys, three chat markers and two planted instructions. It never goes back over the text, which is what lets a crafted input stall many patterns.
+The output of a tool can hold a key that no model should see, or a sentence that was planted to steer it. This scanner looks for fourteen rules in one pass: nine shapes of keys, three chat markers and two planted instructions. At each place it looks only a limited way ahead, so a crafted input can slow it down but never stall it.
 
 - **Raced against:** the same fourteen rules as one pattern in Python's `re`.
 - **Result:** It reads 172.5 MB a second against 2.4, and finds the same matches, byte for byte, in 2,000 documents. On texts built to slow a pattern down, the gap shrinks to 2.3 times. Verdict: **ahead**.
@@ -365,7 +365,7 @@ One answer can ask for several tools, and some of them need another one's result
 
 - **Raced against:** one call after another, and every call at once.
 - **Result:** 100 batches took 30.38 seconds against 52.59 one by one. Starting everything at once took 17.47 and sent 236 calls before the answer they needed, ours 0. Verdict: **ahead**.
-- **Proved:** It opens no file and starts no program. A worker can only talk to agents and tool servers over sockets.
+- **Proved:** It opens no file and starts no program. The only calls that a worker can make are socket calls.
 - **Mind this:** It works in rounds, so it stays above the shortest possible time, 25.82 seconds.
 - **Use it:** `Dispatcher` in Python · [its page](services/dispatcher/README.md) · [source](services/dispatcher/src/main.rt) · [the race](docs/races.md#dispatcher)
 
@@ -377,7 +377,7 @@ Agents repeat their calls, and a cache helps only when it sees that two calls ar
 
 - **Raced against:** a key of sorted JSON, in Python and in JavaScript.
 - **Result:** It found all 2,000 calls that were spelled another way, and gave 0 wrong results on 1,500 calls that only look alike. Python's key missed 500 and mixed up 500. JavaScript's found them all and mixed up 1,000. Verdict: **ahead**.
-- **Proved:** The stored bytes never pass the cap, for any order of the workers.
+- **Proved:** The counter of stored bytes never passes the cap, for any order of the workers.
 - **Mind this:** Use it only for calls whose answer cannot change. A question takes 56.8 µs over its socket, against 15.6 in Python's own process.
 - **Use it:** `ResultCache` in Python · [its page](services/memo_cache/README.md) · [source](services/memo_cache/src/main.rt) · [the race](docs/races.md#result-cache)
 
@@ -441,7 +441,7 @@ One agent with a long job can keep every short one waiting. This queue counts ho
 
 - **Raced against:** first come first served, on a simulated model server.
 - **Result:** Half of 1,500 programs finish within 14.9 seconds instead of 17.9. Long programs pay for it, with 309.9 against 260.6 seconds on average. Verdict: **trade-off**.
-- **Proved:** Every request that it accepted is waiting, running, done or cancelled, for any order of the workers.
+- **Proved:** The waiting, running, done and cancelled requests always add up to all that it accepted, for any order of the workers.
 - **Mind this:** The model server of this race is simulated, and a program is whatever you number: an agent, a user or a team.
 - **Use it:** `FairQueue` in Python · [its page](services/request_queue/README.md) · [source](services/request_queue/src/main.rt) · [the race](docs/races.md#fair-queue)
 
@@ -491,7 +491,7 @@ A power cut in the middle of a save can leave a file that is neither the old sta
 
 - **Raced against:** a rename with no sync, a rename with one sync, and the same steps in Python.
 - **Result:** In 1,000 simulated power cuts for each way, ours always left a whole state, and a rename with no sync left 689 torn ones. The same steps in Python held as well, so this win is the order, not the language. Verdict: **ahead**.
-- **Proved:** The order of its calls: the file is synced before it is renamed, and the folder is synced after.
+- **Proved:** The order of its calls: the file is renamed only after it was written, synced and closed, and the folder is opened only after that rename.
 - **Mind this:** What a disk keeps is tested with a simulator, LazyFS, which cannot test the last sync.
 - **Use it:** `CheckpointStore` in Python · [its page](services/checkpoint_store/README.md) · [source](services/checkpoint_store/src/main.rt) · [the race](docs/races.md#checkpoint-store)
 
@@ -503,7 +503,7 @@ Agents that work together have to hear each other, also when one of them is slow
 
 - **Raced against:** Redis 7.0.15 pub/sub, with its default limits.
 - **Result:** 200,000 messages were sent while the reader paused for 5 seconds. Pub/sub delivered 2,761 and dropped the rest, as it is meant to, and the bus lost 0. Redis also has Streams, which keep messages and were not in this race. Verdict: **ahead**.
-- **Proved:** A channel's count always equals the length of its log, and the stored bytes never pass the cap.
+- **Proved:** A channel's count always equals the length of its log, and the counter of stored bytes never passes the cap.
 - **Mind this:** It keeps nothing on disk, and a full bus refuses new messages.
 - **Use it:** `MessageBus` in Python · [its page](services/message_bus/README.md) · [source](services/message_bus/src/main.rt) · [the race](docs/races.md#message-bus)
 
@@ -512,12 +512,12 @@ Agents that work together have to hear each other, also when one of them is slow
 | What | Command | It needs |
 |---|---|---|
 | The programs are the recorded ones | `python3 -m rattle_agents verify` | nothing |
-| Every program agrees with an independent reference | `python3 scripts/reference_checks.py` | nothing |
+| Random work, compared with an independent reference | `python3 scripts/reference_checks.py` | nothing for fifteen programs. `--huggingface` adds the tokenizer and the renderer, with `transformers`, `jinja2` and a download |
 | Every program makes only the calls on its list, seen from outside | `python3 scripts/system_calls.py` | strace |
 | **Every proof holds, and the build gives the same programs byte for byte** | `scripts/get_rattle.sh` then `scripts/prove.sh` | rustup, gcc, 16 GiB of memory, 10 GB of disk |
 | Each planted bug breaks its proof | `python3 scripts/planted_bugs.py` | the same |
-| The races come out the same | `python3 scripts/race.py setup` then `python3 scripts/race.py run` | [see each race](docs/races.md) |
-| Rattle's compiler against rustc on the same source | `scripts/compare_with_rustc.sh` | rustup |
+| The races come out the same | `python3 scripts/race.py setup` then `python3 scripts/race.py run` | Ubuntu and sudo, best on a spare machine. `setup` installs system packages and changes two system settings |
+| Rattle's compiler against rustc on the same source | `python3 scripts/race.py setup tokenizer html_extractor` then `scripts/compare_with_rustc.sh` | rustup |
 
 The first three run on GitHub at every push, and the proofs run whenever a program changes. This is what the last proof run printed on a machine with 2 processors, where the first build also checks Rattle's own library:
 

@@ -22,7 +22,7 @@ cd predictions && sha256sum --check SHA256SUMS
 | Shell checker | P11, R11 | none of the lines that bash shows let through, at least 10 by the first word, at most 20 µs a command | 0, 19, and 4.6 µs | met |
 | File server | P12, R12 | ours holds every escape, the old reference server does not, and the current one leaks in the race | ours held all 26, the old one failed 16, but the current one leaked nothing | **missed in part** |
 | Edit applier | P13 | equal to its contract on all edits, the first match always wrong where a quote fits twice, counting first wrong at least 500 times, and such overlaps rare in real code | equal on 20,000, 5,931 of 5,931, but only 35, and rare | **missed in part** |
-| Page extractor | P14 | at most a fifth of trafilatura's time a page | 0.64 against 36.4 ms | met |
+| Page extractor | P14 | at most a fifth of trafilatura's time a page | 0.64 against 36.4 ms. An earlier plan had also wanted an F1 within 0.03 of theirs, and it was 0.032 below, which was known before this file was sealed | met |
 | Secret scanner | P15 | time grows in step with the text, and at least as many MB a second as Python | 0.41 and 1.01 times the time a byte at ten times the length, 172.5 against 2.4 MB a second | met |
 | Keyword memory | P16 | at most a hundredth of bm25s's time, at most twice FTS5's, and the brute-force ranking | 0.13 against 2,261 and 4.2 ms, and 0 rankings differ | met |
 | Checkpoint store | P17 | whole after every one of 1,000 cuts, and so are the two rivals that sync, while the rename with no sync loses at least 100 | 1,000, 1,000, 1,000, and 689 torn | met |

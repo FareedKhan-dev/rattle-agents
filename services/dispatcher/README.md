@@ -50,6 +50,7 @@ The program is 576 lines of Rattle, and its proofs are 86 more.
 
 - That a call is sent once, and only after everything it waits for has answered.
 - That a batch with an unknown name or a circle in it sends nothing.
+- That it connects to nothing but 127.0.0.1, which one line of its source says.
 
 ## The race
 

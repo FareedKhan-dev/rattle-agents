@@ -7,7 +7,7 @@ Each folder holds the race of one program and a reference that was written apart
 | shell_checker | `race_shell.py`, `baselines.py` | `grammar_ref.py`, a second grammar, with `mutate.py` for the lines |
 | file_server | `cve_check.py`, `fs_bench.py` | `fs_bench.py`, against the disk itself |
 | edit_applier | `race_edits.py` | `edits_bench.py` |
-| html_extractor | `extract_bench.py` | `extract_bench.py check` |
+| html_extractor | `extract_bench.py` | `extract_bench.py check`, odd pages only |
 | tool_guard | `guard_bench.py` | `guard_bench.py`, against Python's `re` |
 | stream_calls | `race_stream.py`, with `wait_for_end.py` and `reparse.py` | `stream_bench.py` |
 | dispatcher | `race_dispatch.py` | `dispatch_bench.py` |

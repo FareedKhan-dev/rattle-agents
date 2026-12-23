@@ -18,6 +18,7 @@ on:
       - "scripts/prove.sh"
       - "scripts/planted_bugs.py"
       - ".github/workflows/proofs.yml"
+      - "!**/README.md"
 
 permissions:
   contents: read

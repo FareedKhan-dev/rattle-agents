@@ -2,7 +2,7 @@
 
 Part 5 of [Rattle Agents](../../README.md) · [source](src/main.rt) · [proofs](proofs) · [the race](../../docs/races.md#secret-scanner) · called from Python as `SecretScanner`
 
-The output of a tool can hold a key that no model should see, or a sentence that was planted to steer it. This scanner looks for fourteen rules in one pass: nine shapes of keys, three chat markers and two planted instructions. It never goes back over the text, which is what lets a crafted input stall many patterns.
+The output of a tool can hold a key that no model should see, or a sentence that was planted to steer it. This scanner looks for fourteen rules in one pass: nine shapes of keys, three chat markers and two planted instructions. At each place it looks only a limited way ahead, so a crafted input can slow it down but never stall it.
 
 <div align="center"><img src="../../docs/images/scanner.gif" width="780" alt="Three scanners reading the same text for one second: Rattle's build, rustc's build of the same source, and Python's re"></div>
 

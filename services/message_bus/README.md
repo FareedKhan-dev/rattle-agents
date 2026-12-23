@@ -29,7 +29,7 @@ It keeps nothing on disk, and a full bus refuses new messages.
 
 - No input can crash it, short of running out of memory or stack.
 - A channel's count always equals the length of its log, for any order of the workers.
-- The stored bytes never pass the cap that was set at the start. A message over it is refused, never dropped in silence.
+- The counter of stored bytes never passes the cap that was set at the start.
 - The loop of every worker makes only these calls: `accept4`, `read`, `sendto` and `close`, besides asking for memory and waiting on locks. It opens no file and starts no program. The calls that open the port at the start are stated in the source, not proved.
 
 The program is 405 lines of Rattle, and its proofs are 54 more.
@@ -37,6 +37,7 @@ The program is 405 lines of Rattle, and its proofs are 54 more.
 ## What is tested and measured
 
 - That a read from a number gives the messages with that number and after it, in order.
+- That the counter matches what is stored, and that a message over the cap is refused, never dropped in silence.
 - It takes 118,299 messages a second, against 75,396 for Redis under the same load.
 
 ## The race

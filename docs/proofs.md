@@ -54,9 +54,9 @@ A type can carry a rule, on a line that starts with `ghost`. It takes no time an
 | Program | The rule | In the source |
 |---|---|---|
 | Spending gateway | spent plus reserved is at most the cap | `within: { spent + reserved ≤ cap }` |
-| Fair queue | every accepted request is waiting, running, done or cancelled | `none_lost: { accepted ≡ length ids + length run_ids + done + cancelled }` |
+| Fair queue | the waiting, running, done and cancelled requests add up to all the accepted ones | `none_lost: { accepted ≡ length ids + length run_ids + done + cancelled }` |
 | Message bus | a channel's count equals the length of its log | `dense: { length log ≡ count }` |
-| Message bus, result cache | the stored bytes never pass the cap | `within: { bytes ≤ max }` |
+| Message bus, result cache | the counter of stored bytes never passes the cap | `within: { bytes ≤ max }` |
 
 The gateway's `settle` also promises that it charges at most what was reserved, and at most the real cost.
 
@@ -66,7 +66,7 @@ The checkpoint store's promise is about the log of its system calls. The new fil
 
 ### A full contract
 
-The edit applier is the one program whose answers themselves are proved to mean what they say:
+The edit applier has the one function whose answers themselves are proved to mean what they say:
 
 ```rust
 pub fn apply(text: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, Miss>
@@ -115,7 +115,7 @@ Each program's page lists its own bugs and what Rattle said. `python3 scripts/pl
 
 ## What no proof here covers
 
-- **Whether an answer is right,** for every program but the edit applier. A shell line's list of programs, a token id, a ranking and a mask are tested against references that were written apart from the programs.
+- **Whether an answer is right,** for every function but the edit applier's `apply`. A shell line's list of programs, a token id, a ranking and a mask are tested against references that were written apart from the programs.
 - **Time and memory.** Every number of milliseconds in this repository is a measurement.
 - **What a disk or a network does.** A promise about files describes system calls, not what a disk holds after a power cut.
 - **The start of a server.** The few calls that open the port are stated in the source. `python3 scripts/system_calls.py` shows them.
