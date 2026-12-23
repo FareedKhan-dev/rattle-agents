@@ -1,0 +1,30 @@
+{
+ "seed": 3,
+ "batches": 100,
+ "calls": 574,
+ "calls_that_need_another": 236,
+ "batches_with_a_need": 78,
+ "delays_total_s": 52.11,
+ "shortest_possible_s": 25.82,
+ "one_by_one": {
+  "total_s": 52.59,
+  "median_batch_ms": 525,
+  "calls_started_too_early": 0,
+  "batches_with_one": 0,
+  "batches_with_a_wrong_reply": 0
+ },
+ "all_at_once": {
+  "total_s": 17.47,
+  "median_batch_ms": 203,
+  "calls_started_too_early": 236,
+  "batches_with_one": 78,
+  "batches_with_a_wrong_reply": 0
+ },
+ "ours": {
+  "total_s": 30.38,
+  "median_batch_ms": 303,
+  "calls_started_too_early": 0,
+  "batches_with_one": 0,
+  "batches_with_a_wrong_reply": 0
+ }
+}

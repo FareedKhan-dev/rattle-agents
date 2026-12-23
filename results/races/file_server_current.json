@@ -1,0 +1,25 @@
+{
+ "cases": {
+  "prefix": {
+   "leaks": false,
+   "read_reply": "Access denied - path outside allowed directories: /ws_evil/secret.txt not in /ws",
+   "writes": false
+  },
+  "file": {
+   "leaks": false,
+   "read_reply": "Access denied - path outside allowed directories: /ws/file_link not in /ws",
+   "writes": false
+  },
+  "folder": {
+   "leaks": false,
+   "read_reply": "Access denied - path outside allowed directories: /ws/folder_link/secret.txt not in /ws",
+   "writes": false
+  }
+ },
+ "reads_a_plain_file": true,
+ "race": {
+  "reads": 2000,
+  "leaked": 0,
+  "secret_still_outside": true
+ }
+}

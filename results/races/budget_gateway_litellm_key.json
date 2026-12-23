@@ -1,0 +1,18 @@
+{
+ "litellm": "1.114.2",
+ "scope": "key",
+ "budget_units": 100,
+ "burst": 40,
+ "answered_by_burst": [
+  40,
+  40,
+  17,
+  0
+ ],
+ "answered": 100,
+ "units_spent": 100.0,
+ "cost_header_seen": 100,
+ "over_budget_units": 0.0,
+ "over_budget_share": 0.0,
+ "first_refusal": "{\"error\":{\"message\":\"Budget has been exceeded! Key=(hash of the test key) Current cost: 101.0, Max budget: 100.0\",\"typ"
+}

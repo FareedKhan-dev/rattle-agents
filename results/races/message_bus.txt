@@ -1,0 +1,11 @@
+{
+ "arm": "bus",
+ "published": 200000,
+ "acked": 200000,
+ "refused_F": 0,
+ "read_back_unique": 200000,
+ "read_back_bad_or_duplicate": 0,
+ "lost": 0,
+ "publish_wall_s": 1.691,
+ "acked_per_s": 118299
+}

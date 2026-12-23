@@ -1,0 +1,6 @@
+20 transcripts of 50 turns, 39016 tokens at the end (median); id mismatches after the last turn: 0
+turn 1: Hugging Face re-encode 3281 us, service append 1170 us; the append is 35.7% of the re-encode
+turn 10: Hugging Face re-encode 27936 us, service append 1105 us; the append is 4.0% of the re-encode
+turn 25: Hugging Face re-encode 69338 us, service append 1335 us; the append is 1.9% of the re-encode
+turn 50: Hugging Face re-encode 143129 us, service append 1531 us; the append is 1.1% of the re-encode
+all 50 turns of one transcript: Hugging Face 3593.1 ms, service 65.8 ms (54.6 times)

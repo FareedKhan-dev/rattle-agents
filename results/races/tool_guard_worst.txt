@@ -1,0 +1,8 @@
+Rattle's build: process start and an empty document 0.6 ms
+rustc's build of the same code: process start and an empty document 1.1 ms
+one near-miss,    10,000 bytes: Python's re 0.0031 s; Rattle's build 0.0005 s; rustc's build 0.0011 s
+one near-miss,   100,000 bytes: Python's re 0.0306 s; Rattle's build 0.0009 s; rustc's build 0.0014 s
+one near-miss, 1,000,000 bytes: Python's re 0.3058 s; Rattle's build 0.0037 s; rustc's build 0.0048 s
+ repeated eyJ,    10,000 bytes: Python's re 0.0216 s; Rattle's build 0.0097 s; rustc's build 0.0097 s
+ repeated eyJ,   100,000 bytes: Python's re 0.2587 s; Rattle's build 0.1129 s; rustc's build 0.1056 s
+ repeated eyJ, 1,000,000 bytes: Python's re 2.6299 s; Rattle's build 1.1423 s; rustc's build 1.0641 s

@@ -1,0 +1,114 @@
+{
+ "copies": 4,
+ "conversations_each": 400,
+ "seeds": [
+  3,
+  4,
+  5
+ ],
+ "slack": 2,
+ "read_seconds_a_block": 0.004,
+ "write_seconds_a_block": 0.4,
+ "by_cache": {
+  "6000": {
+   "round_robin": {
+    "requests": 14558,
+    "found_share": 0.2186,
+    "found_share_by_seed": [
+     0.215,
+     0.2451,
+     0.1972
+    ],
+    "busiest_over_even": 1.0,
+    "wait_mean_s": 32.41,
+    "wait_p95_s": 112.232
+   },
+   "least_loaded": {
+    "requests": 14558,
+    "found_share": 0.1446,
+    "found_share_by_seed": [
+     0.1425,
+     0.1531,
+     0.1385
+    ],
+    "busiest_over_even": 1.027,
+    "wait_mean_s": 33.938,
+    "wait_p95_s": 62.378
+   },
+   "sticky": {
+    "requests": 14558,
+    "found_share": 0.6301,
+    "found_share_by_seed": [
+     0.7318,
+     0.8348,
+     0.3379
+    ],
+    "busiest_over_even": 1.032,
+    "wait_mean_s": 11.482,
+    "wait_p95_s": 38.615
+   },
+   "ours": {
+    "requests": 14558,
+    "found_share": 0.4395,
+    "found_share_by_seed": [
+     0.3695,
+     0.749,
+     0.2153
+    ],
+    "busiest_over_even": 1.067,
+    "wait_mean_s": 15.786,
+    "wait_p95_s": 34.524
+   }
+  },
+  "24000": {
+   "round_robin": {
+    "requests": 14558,
+    "found_share": 0.6395,
+    "found_share_by_seed": [
+     0.6427,
+     0.6497,
+     0.6267
+    ],
+    "busiest_over_even": 1.0,
+    "wait_mean_s": 1.421,
+    "wait_p95_s": 4.51
+   },
+   "least_loaded": {
+    "requests": 14558,
+    "found_share": 0.6414,
+    "found_share_by_seed": [
+     0.6448,
+     0.6501,
+     0.6299
+    ],
+    "busiest_over_even": 1.059,
+    "wait_mean_s": 1.524,
+    "wait_p95_s": 4.574
+   },
+   "sticky": {
+    "requests": 14558,
+    "found_share": 0.9127,
+    "found_share_by_seed": [
+     0.9122,
+     0.9119,
+     0.9141
+    ],
+    "busiest_over_even": 1.032,
+    "wait_mean_s": 0.194,
+    "wait_p95_s": 0.353
+   },
+   "ours": {
+    "requests": 14558,
+    "found_share": 0.8141,
+    "found_share_by_seed": [
+     0.8173,
+     0.8141,
+     0.8109
+    ],
+    "busiest_over_even": 1.021,
+    "wait_mean_s": 0.844,
+    "wait_p95_s": 3.432
+   }
+  }
+ }
+}

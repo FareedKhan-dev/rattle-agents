@@ -1,0 +1,15 @@
+{
+ "arm": "redis",
+ "version": [
+  "redis_version:7.0.15"
+ ],
+ "output_buffer_limits": "*2 $26 client-output-buffer-limit $67 normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60 ",
+ "published": 200000,
+ "publish_replies_with_a_receiver": 35108,
+ "publish_replies_with_0_receivers": 164892,
+ "subscriber_received": 2761,
+ "subscriber_connection_closed_by_server": true,
+ "lost": 197239,
+ "publish_wall_s": 2.653,
+ "publishes_per_s": 75396
+}

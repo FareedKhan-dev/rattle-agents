@@ -1,0 +1,1 @@
+{"arm": "trafilatura", "version": "2.4.0", "pages": 511, "total_s": 24.9002, "mean_ms": 48.7284, "median_ms": 36.4488, "p95_ms": 119.3697, "max_ms": 310.1562}

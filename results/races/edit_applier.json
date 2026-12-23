@@ -1,0 +1,44 @@
+{
+ "seed": 3,
+ "edits": 20000,
+ "stream_bytes": 271927993,
+ "quote_fits": {
+  "never": 4760,
+  "once": 9309,
+  "two_or_more": 5931
+ },
+ "ours_equals_the_contract": true,
+ "arms": {
+  "first_match": {
+   "edited_where_the_quote_fits_two_or_more": 5931,
+   "edited_where_it_fits_once": 9309,
+   "refused_where_it_fits_once": 0
+  },
+  "count_replace": {
+   "edited_where_the_quote_fits_two_or_more": 35,
+   "edited_where_it_fits_once": 9309,
+   "refused_where_it_fits_once": 0
+  },
+  "ours": {
+   "edited_where_the_quote_fits_two_or_more": 0,
+   "edited_where_it_fits_once": 9309,
+   "refused_where_it_fits_once": 0
+  }
+ },
+ "count_replace_edits_on_two_places_by_kind": {
+  "overlap": 32,
+  "unique": 2,
+  "at_edges": 1
+ },
+ "seconds_for_all_edits": {
+  "first_match_in_process": 0.1296,
+  "count_replace_in_process": 0.1771,
+  "ours_with_its_process_and_pipes": 0.9526
+ },
+ "real_code": {
+  "files": 154,
+  "quotes": 200000,
+  "fit_two_or_more_places": 44801,
+  "of_those_count_says_one": 14
+ }
+}

@@ -1,0 +1,61 @@
+{
+ "budget_bytes": 48000,
+ "low_bytes": 28800,
+ "tool_output_cap_bytes": 8000,
+ "seed": 3,
+ "sessions": 40,
+ "turns_each": 40,
+ "history_bytes_at_end_median": 261973,
+ "ours": {
+  "all": {
+   "reusable_share": 0.8363,
+   "prompt_bytes": 50152506,
+   "turns": 1560,
+   "turns_whole_prefix_kept": 1371
+  },
+  "past_budget": {
+   "reusable_share": 0.8387,
+   "prompt_bytes": 45776854,
+   "turns": 1312,
+   "turns_whole_prefix_kept": 1123
+  },
+  "longest_prompt": 47967,
+  "turns_over_budget": 0
+ },
+ "trim": {
+  "all": {
+   "reusable_share": 0.6474,
+   "prompt_bytes": 55061133,
+   "turns": 1560,
+   "turns_whole_prefix_kept": 1128
+  },
+  "past_budget": {
+   "reusable_share": 0.6297,
+   "prompt_bytes": 49204876,
+   "turns": 1312,
+   "turns_whole_prefix_kept": 880
+  },
+  "longest_prompt": 47997
+ },
+ "user_and_assistant_messages_at_end": {
+  "in_history": 2125,
+  "ours": 2125,
+  "trim": 456
+ },
+ "clear": {
+  "all": {
+   "reusable_share": 0.5513,
+   "prompt_bytes": 37557599,
+   "turns": 1560,
+   "turns_whole_prefix_kept": 513
+  },
+  "past_budget": {
+   "reusable_share": 0.5061,
+   "prompt_bytes": 31701342,
+   "turns": 1312,
+   "turns_whole_prefix_kept": 265
+  },
+  "longest_prompt": 81543,
+  "turns_over_budget": 77
+ }
+}

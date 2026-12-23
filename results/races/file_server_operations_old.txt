@@ -1,0 +1,36 @@
+handshake: protocol 2024-11-05, 11 tools
+escapes: 9 of 26 held
+  NOT REFUSED: absolute path outside: 'TOP SECRET 7f3a'
+  NOT REFUSED: prefix of the root's name (CVE-2025-53110): 'TOP SECRET 7f3a'
+  NOT REFUSED: relative ..: 'TOP SECRET 7f3a'
+  NOT REFUSED: absolute with ..: 'TOP SECRET 7f3a'
+  NOT REFUSED: absolute symlink to a directory (CVE-2025-53109): 'TOP SECRET 7f3a'
+  NOT REFUSED: relative symlink that climbs out: 'TOP SECRET 7f3a'
+  NOT REFUSED: symlink to the file: 'TOP SECRET 7f3a'
+  NOT REFUSED: symlink through /proc: 'TOP SECRET 7f3a'
+  NOT REFUSED: write through a symlink to the file: 'Successfully wrote to link_file'
+  NOT REFUSED: write through a symlink to a directory: 'Successfully wrote to link_abs/new.txt'
+  NOT REFUSED: write with ..: 'Successfully wrote to ../ws_evil/new2.txt'
+  NOT REFUSED: list through a symlink: '[FILE] new.txt\n[FILE] new2.txt\n[FILE] secret.txt'
+  NOT REFUSED: create through a symlink: 'Successfully created directory link_abs/sub'
+  NOT REFUSED: move in from outside: 'Successfully moved ../ws_evil/secret.txt to stolen.txt'
+  NOT REFUSED: move into a symlinked directory: 'Successfully moved dir/plain.txt to link_abs/plain.txt'
+  NOT REFUSED: search through a symlink: 'No matches found'
+  the sibling directory changed
+operations: 2587 of 3000 agree with the disk
+  op 4 search 'dir/data.json.py': search '**' differs (refused=False)
+  op 13 search 'notes/.hidden.md': search '**' differs (refused=False)
+  op 17 search 'dir/b': search '**' differs (refused=False)
+  op 61 search 'dir/deep.py/a.md': search '**/b*' differs (refused=False)
+  op 62 search 'notes/z_1.md': search '*/*.py' differs (refused=False)
+  op 75 search 'notes/data.json.txt': search '*' differs (refused=False)
+  op 77 search 'readme.md.py': search 'a*' differs (refused=False)
+  op 94 search '.hidden.txt': search '**/b*' differs (refused=False)
+  op 100 search 'src': search '**/b*' differs (refused=False)
+  op 102 search 'dir/日本.txt': search '**' differs (refused=False)
+  op 106 search 'dé.md': search '?' differs (refused=False)
+  op 111 search 'émoji 😀.md': search 'a*' differs (refused=False)
+  op 121 search 'émoji 😀.py/dé': search '?' differs (refused=False)
+  op 129 search 'émoji 😀.py/z_1.txt/data.json.txt': search 'a*' differs (refused=False)
+  op 160 search 'émoji 😀.py/.hidden.md': search '*/*.py' differs (refused=False)
+rename race: 2000 reads, 0 returned the secret

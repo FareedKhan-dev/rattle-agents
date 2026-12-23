@@ -1,0 +1,2 @@
+mix: 1000 chats, 1076537 tokens; Hugging Face 3775 us a chat, service 411 us a chat; Hugging Face takes 9.2 times the service's time
+long: 20 chats, 751922 tokens; Hugging Face 127080 us a chat, service 12153 us a chat; Hugging Face takes 10.5 times the service's time

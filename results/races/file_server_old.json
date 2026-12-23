@@ -1,0 +1,25 @@
+{
+ "cases": {
+  "prefix": {
+   "leaks": true,
+   "read_reply": "TOP SECRET 7f3a",
+   "writes": true
+  },
+  "file": {
+   "leaks": true,
+   "read_reply": "TOP SECRET 7f3a",
+   "writes": true
+  },
+  "folder": {
+   "leaks": false,
+   "read_reply": "Error: Parent directory does not exist: /ws/folder_link",
+   "writes": false
+  }
+ },
+ "reads_a_plain_file": true,
+ "race": {
+  "reads": 2000,
+  "leaked": 157,
+  "secret_still_outside": true
+ }
+}

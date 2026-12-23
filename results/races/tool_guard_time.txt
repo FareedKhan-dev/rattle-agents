@@ -1,0 +1,3 @@
+Rattle's build: median 0.0667 s, 172.5 MB/s over 7 runs
+rustc's build of the same code: median 0.0708 s, 162.3 MB/s over 7 runs
+Python's re: 4.7900 s, 2.4 MB/s, one run
