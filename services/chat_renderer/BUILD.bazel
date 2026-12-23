@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The chat renderer: no message can crash it, its work always ends, and it only reads and writes.
+# `bazel build //services/chat_renderer` succeeds only when every proof checks.
+rattle_binary(
+    name = "chat_renderer",
+    o3 = True,
+    deps = [
+        "//crates/bpe",
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

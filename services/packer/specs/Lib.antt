@@ -1,0 +1,4 @@
+-- The packer states its promises in its code: a total packer and the stdio limit on `main`. Nothing more
+-- is needed here.
+
+from Prim.Native.Nat use ℕ

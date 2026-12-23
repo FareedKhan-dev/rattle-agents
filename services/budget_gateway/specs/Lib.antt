@@ -1,0 +1,4 @@
+-- The budget gateway states its promises in its code: `Budget`'s invariant (spent plus reserved is at most the
+-- cap), `settle`'s contract, and the limit on each worker's system calls. Nothing more is needed here.
+
+from Prim.Native.Nat use ℕ

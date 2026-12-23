@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.tool_guard.crate.given use
+    main-given, private_key_tail-given, push_u64-given, read_all-given, read_length-given, run_len-given,
+    scan-given, starts_at_nocase-given, write_all-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- A run stays inside the text and under its limit.
+abbrev pub run_len {𝓁} : run_len-given {𝓁, _}
+run_len = record {
+  loop-n = λ now.
+    (now.n ≤ now.limit) × (now.n ≤ now.room) × (now.from + now.room ≡ length now.text.now);
+  loop-n-measure = λ now. now.room - now.n;
+}
+
+abbrev pub starts_at_nocase {𝓁} : starts_at_nocase-given {𝓁, _}
+starts_at_nocase = record {
+  loop-k = λ now.
+    (now.k ≤ length now.lit.now) × (now.at + length now.lit.now ≤ length now.text.now);
+  loop-k-measure = λ now. length now.lit - now.k;
+}
+
+-- The downward search: k counts down from one past the run.
+abbrev pub private_key_tail {𝓁} : private_key_tail-given {𝓁, _}
+private_key_tail = record {
+  loop-k = λ now.
+    (now.k ≤ now.run + 1) × ((now.run ≡ 0) ⊎ (now.from + now.run ≤ length now.text.now));
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+-- The scan moves forward every turn, so the bytes left to look at shrink.
+abbrev pub scan {𝓁} : scan-given {𝓁, _}
+scan = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.text - now.at;
+  loop-b = λ now. ⊤;
+}
+
+abbrev pub read_length {𝓁} : read_length-given {𝓁, _}
+read_length = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub read_all {𝓁} : read_all-given {𝓁, _}
+read_all = record {
+  loop-count = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}
+
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record { loop-bytes = λ now. ⊤ }
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record { loop-rest = λ now. ⊤ }

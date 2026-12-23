@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The checkpoint store: the order of its system calls is proved, from the first read to the last sync.
+# Adapted from Rattle's tests/programs/save and tests/programs/replace/durable (Apache-2.0).
+# `bazel build //services/checkpoint_store` succeeds only when every proof checks.
+rattle_binary(
+    name = "checkpoint_store",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

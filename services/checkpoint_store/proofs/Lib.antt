@@ -1,0 +1,218 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+-- The checkpoint store's IO claim (`Kept Storing`), goal by goal. The helpers and the shape of each answer are
+-- adapted from Rattle's `tests/programs/save` (the input, the file's create, reads and writes) and
+-- `tests/programs/replace/durable` (a sync, the close, and a rename that needs the file's whole history), both
+-- Apache-2.0; the directory's open and sync after the rename are this program's own. The default tactic answers
+-- every other goal.
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use suc, ℕ
+use Rattle.checkpoint_store.crate.needs as needs
+from Rattle.checkpoint_store.specs use
+    AreEnds, IsNext, IsRenamed, IsSynced, Storing, closes, creates, draft, here, opens_directory, reads, renames,
+    starts, syncs, syncs_directory, target, writes
+from Rattle.std.specs.System.Files use AreFiles
+from Rattle.std.specs.System.Fs.Clauses use IsWrite, MayDo, MayStart, next, progress
+from Rattle.std.specs.System.Fs.Control use IsOpenBy, are_valid, no_options
+from Rattle.std.specs.System.Fs.Paths use done
+from Rattle.std.specs.System.Io use bytes_read, count_of
+from Rattle.std.specs.Lemmas.Files use is_whole
+from Rattle.std.specs.Lemmas.Fs use
+    did_open, ghost_for, may_do, may_start, means_it, was_ok, within_claim
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use HasMade, MayBe, Session, after
+from RattleDescriptions.Io.Sessions use Log, a_start, history
+from RattleGenerated.Prelude use Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from std.Bool use true
+from native.List use length, length-append
+from std.List use [], ◌++◌, ◌∷◌, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev errno : ℕ → ℕ
+errno code = code
+
+-- ---- Helpers
+
+-- A call that the claim allows in session `id`, with what is known of the log at that call (as in `durable`).
+expected {𝓁} : {id : ℕ} (file : Session) (Is : Exchange → Type 0)
+    → file.id ≡ id
+    → ((call : Exchange) (now : Log) → Is call → MayBe file.run now → AreFiles now → IsNext now call id)
+    → MayDo (ghost_for {𝓁} Storing) file Is
+expected file Is is each =
+    may_do (ghost_for Storing) Storing (means_it Storing) file Is
+      λ call it now is_now kept _.
+        (kept.1, subst (IsNext now call) (sym is) (each call now it is_now kept.0))
+
+may_begin {𝓁} : MayStart (ghost_for {𝓁} Storing)
+may_begin =
+    may_start (ghost_for Storing) Storing (means_it Storing) tt
+      λ _ file descriptor _ kept _ is. (kept.1, closes file descriptor (sym is))
+
+-- A write sends what an earlier read of the input gave (as in `save`).
+may_write {𝓁} : (from to : Session) (descriptor : ℕ) (read : Exchange)
+    → AreEnds from to
+    → HasMade (after from read)
+    → MayDo (ghost_for {𝓁} Storing) to (IsWrite descriptor (bytes_read read))
+may_write from to descriptor read (is_input, is_file, one_run) made =
+    may_do (ghost_for Storing) Storing (means_it Storing) to _ λ call it now is_now kept _.
+      let (later, is_all) = made now (subst (λ run. MayBe run now) one_run is_now) in
+      (kept.1, subst (IsNext now call) (sym is_file)
+        (writes descriptor from.calls later read (is_all ∙ λ i. history (is_input i) now) it))
+
+-- A call that succeeded, read back from its answer (as in `durable`).
+was_done : {result : Result (Unit {0}) ℕ} {value : Unit {0}} (answer : ℤ)
+    → result ≡ done errno answer
+    → result ≡ Ok value
+    → (code : ℕ) × (answer ≡ pos code)
+was_done (pos code) _ _ = (code, refl)
+was_done (negsuc _) is is_ok = absurd (cc only (is, is_ok))
+
+-- ---- The input and the file
+
+pub store-stdin_session-from-requires {𝓁} : needs.store-stdin_session-from-requires-goal {𝓁}
+store-stdin_session-from-requires known = record {
+  plain = tt;
+  io = (may_begin,
+      expected (next (progress known.this-call.ends known.io.old)) _ (ap suc known.requires.io)
+        λ _ _ is _ _. starts is);
+}
+
+pub store-stdin_session-from-always {𝓁} : needs.store-stdin_session-from-always-goal {𝓁}
+store-stdin_session-from-always _ = within_claim (ghost_for Storing) Storing (means_it Storing)
+
+pub store-create-to-requires {𝓁} : needs.store-create-to-requires-goal {𝓁}
+store-create-to-requires known =
+    let own = known.stdin_session-from.io in
+    let is_second : suc (length own) ≡ 2 =
+      omega only (ap length known.stdin_session-from.ensures.io.1,
+        length-append known.io.old [ a_start ], known.requires.io) in
+    record {
+      plain = tt;
+      io = ((refl, omega), (may_begin,
+          expected (next (progress known.this-call.ends own)) _ is_second λ _ _ is _ _. creates is));
+    }
+
+pub store-create-to-always {𝓁} : needs.store-create-to-always-goal {𝓁}
+store-create-to-always _ = within_claim (ghost_for Storing) Storing (means_it Storing)
+
+pub store-read-count-requires-clause-allowed {𝓁} : needs.store-read-count-requires-clause-allowed-goal {𝓁}
+store-read-count-requires-clause-allowed known =
+    expected known.loop-count.from _ known.loop-count.invariant.0.0 λ _ _ is _ _. reads _ is
+
+pub store-write-written-requires {𝓁} : needs.store-write-written-requires-goal {𝓁}
+store-write-written-requires known =
+    let (call, is, added, begins, is_result) = known.read-count.ensures.reads in
+    let answer = was_ok errno call.result is_result known.in_ok-count.is in
+    let is_count : count_of call ≡ known.in_ok-count.field-0 =
+      λ i. count_of (record call { result = answer i }) in
+    let is_sent : bytes_read call ≡ known.split_at.result.0.now = cc in
+    record {
+      not_empty = grind only (is.has_bytes, is_count, ap length is_sent, known.if-count-eq0.is);
+      allowed =
+          subst
+            (λ bytes. MayDo (ghost_for Storing) known.loop-count.to.session
+              (IsWrite known.loop-count.to.descriptor bytes))
+            is_sent
+            (may_write known.loop-count.from known.loop-count.to.session _ call known.loop-count.invariant.0
+              added.1);
+    }
+
+pub store-sync_all-requires {𝓁} : needs.store-sync_all-requires-goal {𝓁}
+store-sync_all-requires known =
+    expected known.loop-count.to.session _ known.loop-count.invariant.0.1 λ _ _ is _ _. syncs _ is
+
+-- ---- The rename: the file's whole history ends with a sync that succeeded and its close
+
+pub store-rename-requires {𝓁} : needs.store-rename-requires-goal {𝓁}
+store-rename-requires known =
+    let ends = known.this-call.ends in
+    let sync = known.sync_all.ensures.value in
+    let (close, is_close, is_over, _) = known.close-_closed.ensures.value in
+    let file = known.loop-count.to.session in
+    let last = after known.borrow-sync_all.new.session close in
+    let all : after (after file sync.call) close ≡ last = λ i. after (sync.made.is i).session close in
+    let synced : IsSynced last.calls = record {
+      before = file.calls;
+      sync = sync.call;
+      close = close;
+      are_all = sym (append_assoc file.calls [ sync.call ] [ close ]) ∙ λ i. (all i).calls;
+      synced =
+          let (code, is) = was_done sync.call.result sync.gives known.in_ok-sync_all.is in
+          (_, code, sync.is, is);
+      closed = (_, is_close);
+    } in
+    let run_is : file.run ≡ ends = known.loop-count.invariant.0.2 ∙ known.loop-count.invariant.1 in
+    let is_file : last.id ≡ 2 = (λ i. (sym all i).id) ∙ known.loop-count.invariant.0.1 in
+    let own = known.stdin_session-from.io in
+    let is_third : suc (length known.create-to.io) ≡ 3 =
+      omega only (ap length known.create-to.ensures.io.1, length-append own [ (known.create-to.ensures.io.0).0 ],
+        ap length known.stdin_session-from.ensures.io.1, length-append known.io.old [ a_start ],
+        known.requires.io) in
+    record {
+      plain = tt;
+      io = ((refl, omega), (refl, omega), (may_begin,
+          expected (next (progress ends known.create-to.io)) _ is_third
+            λ _ now is is_now tidy.
+              let is_last : MayBe last.run now =
+                subst (λ (it : Session). MayBe it.run now) all (subst (λ run. MayBe run now) (sym run_is) is_now) in
+              let whole = is_whole {𝓁} last now is_over.0 is_over.1 is_last tidy in
+              renames is (subst IsSynced (sym whole ∙ ap (λ id. history id now) is_file) synced)));
+    }
+
+pub store-rename-always {𝓁} : needs.store-rename-always-goal {𝓁}
+store-rename-always _ = within_claim (ghost_for Storing) Storing (means_it Storing)
+
+-- ---- The directory: opened only after the rename succeeded, then synced and closed
+
+pub store-open-directory-requires {𝓁} : needs.store-open-directory-requires-goal {𝓁}
+store-open-directory-requires known =
+    let ends = known.this-call.ends in
+    let options : known.borrow-read-3.new ≡ record no_options { read = true } =
+      known.read.ensures.value.1 ∙ known.end-value ∙ known.read.ensures.value.0
+      ∙ λ i. record (known.new-options.ensures.value i) { read = true } in
+    let answer = known.rename.ensures.io in
+    let renamed = after (next (progress ends known.create-to.io)) answer.call in
+    let own = known.stdin_session-from.io in
+    let is_third : suc (length known.create-to.io) ≡ 3 =
+      omega only (ap length known.create-to.ensures.io.1, length-append own [ (known.create-to.ensures.io.0).0 ],
+        ap length known.stdin_session-from.ensures.io.1, length-append known.io.old [ a_start ],
+        known.requires.io) in
+    let is_fourth : suc (length known.rename.io) ≡ 4 =
+      omega only (ap length answer.is_next, length-append known.create-to.io [ answer.call ], is_third) in
+    record {
+      plain = tt;
+      io = (ap are_valid options, (refl, omega), (may_begin,
+          expected (next (progress ends known.rename.io)) _ is_fourth
+            λ call now is is_now tidy.
+              let whole = is_whole {𝓁} renamed now answer.is_over.0 answer.is_over.1 is_now tidy in
+              let (code, gave) = was_done answer.call.result answer.gives known.in_ok-rename.is in
+              let was_renamed : IsRenamed renamed.calls = record {
+                rename = answer.call;
+                is_all = refl;
+                renamed = (code, answer.is, gave);
+              } in
+              opens_directory (subst (λ it. IsOpenBy it here call) options is)
+                (subst IsRenamed (sym whole ∙ ap (λ id. history id now) is_third) was_renamed)));
+    }
+
+pub store-open-directory-always {𝓁} : needs.store-open-directory-always-goal {𝓁}
+store-open-directory-always _ = within_claim (ghost_for Storing) Storing (means_it Storing)
+
+pub store-sync_all-2-requires {𝓁} : needs.store-sync_all-2-requires-goal {𝓁}
+store-sync_all-2-requires known =
+    let ends = known.this-call.ends in
+    let answer = known.rename.ensures.io in
+    let own = known.stdin_session-from.io in
+    let is_fourth : suc (length known.rename.io) ≡ 4 =
+      omega only (ap length answer.is_next, length-append known.create-to.io [ answer.call ],
+        ap length known.create-to.ensures.io.1, length-append own [ (known.create-to.ensures.io.0).0 ],
+        ap length known.stdin_session-from.ensures.io.1, length-append known.io.old [ a_start ],
+        known.requires.io) in
+    let opened =
+      did_open errno (progress ends known.rename.io) (IsOpenBy known.borrow-read-3.new here)
+        known.open-directory.ensures.io.0 known.in_ok-directory.is in
+    let directory = known.in_ok-directory.field-0 in
+    expected directory.session _ ((λ i. (sym opened i).id) ∙ is_fourth) λ _ _ is _ _. syncs_directory _ is

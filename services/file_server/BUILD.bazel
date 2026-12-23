@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The file server (MCP over stdio): no input can crash it, and `openat2` is its only call that opens a file.
+# `bazel build //services/file_server` succeeds only when every proof checks.
+rattle_binary(
+    name = "file_server",
+    o3 = True,
+    deps = [
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

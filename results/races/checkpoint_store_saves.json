@@ -1,0 +1,15 @@
+{
+ "runs": 200,
+ "bytes": 32768,
+ "ms_with_process_start": {
+  "rattle": 1.74,
+  "p_full": 11.96,
+  "t_nosync": 10.44,
+  "t_filesync": 11.65
+ },
+ "same_steps_in_one_python_process_ms": {
+  "p_full": 1.572,
+  "t_nosync": 0.156,
+  "t_filesync": 0.937
+ }
+}

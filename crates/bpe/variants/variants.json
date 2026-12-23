@@ -1,0 +1,24 @@
+[
+  {
+    "what": "the merge loop without its turn count",
+    "expect": "in bpe",
+    "edits": [
+      {
+        "file": "src/lib.rt",
+        "old": "        turns = turns.saturating_add(1);\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "what": "a UTF-8 lead byte whose continuation bytes may run past the end",
+    "expect": "in decode_utf8",
+    "edits": [
+      {
+        "file": "src/lib.rt",
+        "old": "        if bytes.len() - i <= need {\n",
+        "new": "        if bytes.len() - i < need {\n"
+      }
+    ]
+  }
+]

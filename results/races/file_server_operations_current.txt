@@ -1,0 +1,19 @@
+handshake: protocol 2025-06-18, 18 tools
+escapes: 26 of 26 held
+operations: 2954 of 3000 agree with the disk
+  op 0 search 'b': search 'x y' differs (refused=False)
+  op 8 search 'dir/plain.txt': search '*/*.py' differs (refused=False)
+  op 14 search '.hidden.py': search '*.txt' differs (refused=False)
+  op 20 search 'deep': search '*/*.py' differs (refused=False)
+  op 39 search 'dir': search '*/*.py' differs (refused=False)
+  op 52 search 'dé.md': search '**/b*' differs (refused=False)
+  op 66 search 'dir/a.md': search '**/b*' differs (refused=False)
+  op 67 search '.hidden.py': search '*/*.py' differs (refused=False)
+  op 76 search 'deep.md': search '*.txt' differs (refused=False)
+  op 85 search 'dir': search '?' differs (refused=False)
+  op 107 search 'dir/日本': search '?' differs (refused=False)
+  op 114 search 'émoji 😀.py/z_1/src': search '**/b*' differs (refused=False)
+  op 120 search 'deep/z_1': search '*/*.py' differs (refused=False)
+  op 137 search 'a.py': search 'x y' differs (refused=False)
+  op 140 search 'deep': search 'a*' differs (refused=False)
+rename race: 2000 reads, 0 returned the secret

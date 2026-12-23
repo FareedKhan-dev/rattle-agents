@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.message_bus.crate.given use cut-given, impl-Channel-read_into-given, push_decimal-given, serve-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- At most 20 digits: the first loop fills them, the second writes them back in order.
+abbrev pub push_decimal {𝓁} : push_decimal-given {𝓁, _}
+push_decimal = record {
+  loop-count = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-measure = λ now. 20 - now.count;
+  loop-count-2 = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-2-measure = λ now. now.count;
+}
+
+abbrev pub cut {𝓁} : cut-given {𝓁, _}
+cut = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+-- One message a turn, at most `max` of them.
+abbrev pub impl-Channel-read_into {𝓁} : impl-Channel-read_into-given {𝓁, _}
+impl-Channel-read_into = record {
+  loop-written = λ now. ⊤;
+  loop-written-measure = λ now. now.max - now.written;
+  loop-b = λ now. ⊤;
+}
+
+abbrev pub serve {𝓁} : serve-given {𝓁, _}
+serve = record {
+  loop-stream = λ now. length now.buffer ≡ 65536;
+  loop-b = λ now. length now.buffer ≡ 65536;
+}

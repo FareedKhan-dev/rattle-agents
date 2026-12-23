@@ -1,0 +1,1241 @@
+//! Tool-call grammar masks: for a model writing tool calls in Qwen3.5's format, the next tokens that keep
+//! its output a valid start of calls, one bit per token id, so a server can mask the logits before sampling and the
+//! model can never write a malformed call.
+//!
+//! The format (what the chat template renders and `services/stream_calls` reads):
+//!
+//!     <tool_call>\n<function=NAME>\n
+//!     <parameter=KEY>\nVALUE\n</parameter>\n          (once per argument)
+//!     </function>\n</tool_call>
+//!
+//! and further calls after a line feed. NAME is one of the request's functions. KEY is one of that function's
+//! parameters, each at most once, and `</function>` comes only after every required one. A VALUE is any text for a
+//! string parameter, a minus sign at most and digits for an integer, `true` or `false` for a boolean, and one of the
+//! listed words for an enum. A string value may not hold `<parameter=`, `</parameter>`, `</function>` or
+//! `</tool_call>`, the strings at which the common tool parsers end a value, a function or a call.
+//!
+//! The mask: an ordinary token is allowed when the text so far followed by its bytes is the start of a valid output.
+//! The added tokens `<tool_call>` and `</tool_call>` are allowed the same way by their text, outside string values
+//! only. `<|im_end|>` and `<|endoftext|>` are allowed only after whole calls, and no other added token ever is.
+//!
+//! What the verdict claims: the grammar, the automaton and the request handling are total (every
+//! request gets an answer, and nothing panics), and `main`'s only system calls are reads (standard input and the
+//! table file on descriptor 3), writes to standard output, and the heap's own. That every allowed token keeps the
+//! text a valid start, and every refused one does not, is tested against a reference
+//! (`bench/grammar_masks/mask_ref.py`).
+//!
+//! The protocol: each request is an 8-byte little-endian length and the request, one letter and its body:
+//! - `M`: the mask width (8 bytes: how many ids the model's logits have), the schema's length (8 bytes), the schema,
+//!   then the text the model has written so far. Reply `M` and the mask: (width + 7) / 8 bytes, bit i % 8 of byte
+//!   i / 8 for id i (the layout of a 32-bit word mask, least significant first).
+//! - `A`: the schema's length, the schema, and a text. Reply `A` and one byte: 1 when the text is whole calls, else 0.
+//! The schema is lines, each ending in a line feed: `F` and a function's name; `K`, a type letter (`s`, `i`, `b` or
+//! `e`), `1` or `0` for required, and a parameter's name (it belongs to the last `F`); `E` and a word (it belongs to
+//! the last `K`, whose type is `e`). The names, each function's keys and each enum's words come sorted by their
+//! bytes, with no repeats; names and keys hold no `>`. A request that cannot be answered gets `X` and one reason byte
+//! (1: the text is not the start of a valid output, 2: not a request, 3: the schema is refused, 4: the width is past
+//! the cap). Every reply is framed by its 8-byte length. A request length past the cap gets the framed reply `B`, and
+//! the service stops.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use bpe::Tables;
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const TABLES: u32 = 3;
+
+/// A request longer than this breaks the stream (256 MiB).
+const MAX_REQUEST: u64 = 268435456;
+/// At most this many ids in a mask.
+const MAX_WIDTH: u64 = 16777216;
+/// At most this many keys in one function (the used ones are the bits of a u64).
+const MAX_KEYS: usize = 64;
+/// No id.
+const NO_ID: u64 = u64::MAX;
+
+// Reasons for an `X` reply
+const NOT_PREFIX: u8 = 1;
+const NOT_REQUEST: u8 = 2;
+const BAD_SCHEMA: u8 = 3;
+const TOO_WIDE: u8 = 4;
+
+// What the automaton reads (a state's MODE)
+/// A fixed word, its byte POS next
+const M_LIT: u64 = 0;
+/// A function's name: the names [LO, HI) still fit the POS bytes typed
+const M_NAME: u64 = 1;
+/// `<parameter=` or `</function>`, POS bytes typed
+const M_PSTART: u64 = 2;
+/// A parameter's name, as M_NAME over the function's keys
+const M_KEY: u64 = 3;
+/// A string value: POS bytes of the patterns [LO, HI) typed since the last `<`
+const M_STR: u64 = 4;
+/// An integer value: POS 0 before anything, 1 after a minus sign, 2 after a digit
+const M_INT: u64 = 5;
+/// A boolean or enum value, as M_NAME over its words
+const M_WORD: u64 = 6;
+/// Whole calls: the output may end here
+const M_DONE: u64 = 7;
+/// No valid output starts with the text
+const M_DEAD: u64 = 8;
+
+// The fields of a state
+const MODE: usize = 0;
+const WORD: usize = 1;
+const POS: usize = 2;
+const LO: usize = 3;
+const HI: usize = 4;
+const FUNC: usize = 5;
+const USED: usize = 6;
+const KEY: usize = 7;
+/// In a string value: the last byte was a line feed
+const NL: usize = 8;
+/// In a string value: a line feed came just before the `<` being matched
+const NL_LT: usize = 9;
+
+// The fixed words, first in every grammar
+const W_HEAD: usize = 0;
+const W_NAME_NL: usize = 1;
+const W_KEY_NL: usize = 2;
+const W_POPEN: usize = 3;
+const W_FCLOSE: usize = 4;
+const W_CLOSER: usize = 5;
+const W_FALSE: usize = 6;
+const W_PATTERNS: usize = 8;
+const W_PARAM_END: usize = 9;
+
+// Value types
+const T_STRING: u64 = 0;
+const T_INTEGER: u64 = 1;
+const T_BOOLEAN: u64 = 2;
+const T_ENUM: u64 = 3;
+
+/// A request's functions, compiled: every word's bytes in one buffer, and each list a range of word ids.
+struct Grammar {
+    bytes: Vec<u8>,
+    word_at: Vec<usize>,
+    word_len: Vec<usize>,
+    /// Per word: its value type (keys only), and its enum words as a range (enum keys only)
+    kind: Vec<u64>,
+    enum_lo: Vec<usize>,
+    enum_hi: Vec<usize>,
+    /// The function names, as the words [names_lo, names_hi)
+    names_lo: usize,
+    names_hi: usize,
+    /// Per function: its keys as a range of words, and bit i set when key `key_lo + i` is required
+    key_lo: Vec<usize>,
+    key_hi: Vec<usize>,
+    required: Vec<u64>,
+}
+
+impl Drop for Grammar {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// Every ordinary token's bytes, the ids grouped by their first byte, the ids whose bytes may finish a pattern in a
+/// string value (they hold `>` or `=`), and the added tokens the grammar knows.
+struct Vocab {
+    bytes: Vec<u8>,
+    at: Vec<usize>,
+    len: Vec<usize>,
+    by_first: Vec<u32>,
+    first_at: Vec<usize>,
+    closing: Vec<u32>,
+    open_id: u64,
+    close_id: u64,
+    stop_a: u64,
+    stop_b: u64,
+}
+
+impl Drop for Vocab {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+// ---- words ----
+
+/// Byte `i` of word `w`, or 256 (no byte) past its end.
+fn wbyte(g: &Grammar, w: usize, i: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if w >= g.word_at.len() || w >= g.word_len.len() || i >= g.word_len[w] {
+        return 256;
+    }
+    let at = g.word_at[w].saturating_add(i);
+    if at < g.bytes.len() { g.bytes[at] as u64 } else { 256 }
+}
+
+/// How many bytes word `w` has (0 for no word).
+fn wlen(g: &Grammar, w: usize) -> usize
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if w < g.word_len.len() { g.word_len[w] } else { 0 }
+}
+
+/// Appends a word and gives its id.
+fn add_word(g: &mut Grammar, bytes: &[u8]) -> usize
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let id = g.word_at.len();
+    let at = g.bytes.len();
+    g.word_at.push(at);
+    g.word_len.push(bytes.len());
+    for &b in bytes {
+        g.bytes.push(b);
+    }
+    g.kind.push(T_STRING);
+    g.enum_lo.push(0);
+    g.enum_hi.push(0);
+    id
+}
+
+/// Whether word `a` sorts strictly before word `b` (byte by byte; a prefix first).
+fn before(g: &Grammar, a: usize, b: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let n = wlen(g, a);
+    let m = wlen(g, b);
+    let mut i: usize = 0;
+    while i < n && i < m {
+        let x = wbyte(g, a, i);
+        let y = wbyte(g, b, i);
+        if x != y {
+            return x < y;
+        }
+        i = i.saturating_add(1);
+    }
+    n < m
+}
+
+/// The words of [lo, hi) whose byte `pos` is `c`, as a range, empty when there are none. The words are sorted and
+/// share their first `pos` bytes, so these are side by side.
+fn narrow(g: &Grammar, lo: usize, hi: usize, pos: usize, c: u8) -> (usize, usize)
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let want = c as u64;
+    let mut a = lo;
+    while a < hi && wbyte(g, a, pos) != want {
+        a = a.saturating_add(1);
+    }
+    let mut b = a;
+    while b < hi && wbyte(g, b, pos) == want {
+        b = b.saturating_add(1);
+    }
+    (a, b)
+}
+
+// ---- the schema ----
+
+/// Whether `bytes` holds `b`.
+fn holds(bytes: &[u8], b: u8) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &x in bytes {
+        if x == b {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where the line that starts at `from` ends (its line feed, or the schema's end).
+fn line_end(s: &[u8], from: usize) -> usize
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = from;
+    while i < s.len() && s[i] != b'\n' {
+        i = i.saturating_add(1);
+    }
+    i
+}
+
+/// The bytes of `s` in [from, to).
+fn piece(s: &[u8], from: usize, to: usize) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = from;
+    while i < to && i < s.len() {
+        out.push(s[i]);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// A key's type from its letter.
+fn type_of(t: u8) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if t == b's' {
+        Some(T_STRING)
+    } else if t == b'i' {
+        Some(T_INTEGER)
+    } else if t == b'b' {
+        Some(T_BOOLEAN)
+    } else if t == b'e' {
+        Some(T_ENUM)
+    } else {
+        None
+    }
+}
+
+/// The fixed words, in the order of the W_ constants. The four patterns come sorted, as narrowing needs.
+fn fixed() -> Grammar
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut g = Grammar {
+        bytes: Vec::new(),
+        word_at: Vec::new(),
+        word_len: Vec::new(),
+        kind: Vec::new(),
+        enum_lo: Vec::new(),
+        enum_hi: Vec::new(),
+        names_lo: 0,
+        names_hi: 0,
+        key_lo: Vec::new(),
+        key_hi: Vec::new(),
+        required: Vec::new(),
+    };
+    let _ = add_word(&mut g, b"\n<tool_call>\n<function=");
+    let _ = add_word(&mut g, b"\n");
+    let _ = add_word(&mut g, b"\n");
+    let _ = add_word(&mut g, b"<parameter=");
+    let _ = add_word(&mut g, b"</function>\n</tool_call>");
+    let _ = add_word(&mut g, b"\n</parameter>\n");
+    let _ = add_word(&mut g, b"false");
+    let _ = add_word(&mut g, b"true");
+    let _ = add_word(&mut g, b"</function>");
+    let _ = add_word(&mut g, b"</parameter>");
+    let _ = add_word(&mut g, b"</tool_call>");
+    let _ = add_word(&mut g, b"<parameter=");
+    g
+}
+
+/// Compiles a schema, or gives `None` when it breaks a rule. Three passes, so that the names are one range, each
+/// function's keys one range, and each enum's words one range.
+fn compile(s: &[u8]) -> Option<Grammar>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut g = fixed();
+    // Pass 1: the function names
+    g.names_lo = g.word_at.len();
+    let mut at: usize = 0;
+    while at < s.len() {
+        let end = line_end(s, at);
+        if end >= s.len() {
+            return None;
+        }
+        let first = s[at];
+        if first == b'F' {
+            let name = piece(s, at.saturating_add(1), end);
+            if name.len() == 0 || holds(name.as_slice(), b'>') {
+                return None;
+            }
+            let w = add_word(&mut g, name.as_slice());
+            if w > g.names_lo && !before(&g, w - 1, w) {
+                return None;
+            }
+            g.key_lo.push(0);
+            g.key_hi.push(0);
+            g.required.push(0);
+        } else if first != b'K' && first != b'E' {
+            return None;
+        }
+        at = if end >= at { end.saturating_add(1) } else { at.saturating_add(1) };
+    }
+    g.names_hi = g.word_at.len();
+    if g.names_hi == g.names_lo {
+        return None;
+    }
+    // Pass 2: each function's keys
+    let keys_lo = g.word_at.len();
+    let mut f: usize = 0;
+    at = 0;
+    while at < s.len() {
+        let end = line_end(s, at);
+        if end >= s.len() {
+            return None;
+        }
+        let first = s[at];
+        if first == b'F' {
+            f = f.saturating_add(1);
+            let here = g.word_at.len();
+            if f > g.key_lo.len() || f > g.key_hi.len() {
+                return None;
+            }
+            g.key_lo[f - 1] = here;
+            g.key_hi[f - 1] = here;
+        } else if first == b'K' {
+            if f == 0 || f > g.key_lo.len() || f > g.key_hi.len() || f > g.required.len() {
+                return None;
+            }
+            if end < at.saturating_add(4) {
+                return None;
+            }
+            let Some(kind) = type_of(s[at.saturating_add(1)]) else {
+                return None;
+            };
+            let req = s[at.saturating_add(2)];
+            if req != b'0' && req != b'1' {
+                return None;
+            }
+            let name = piece(s, at.saturating_add(3), end);
+            if name.len() == 0 || holds(name.as_slice(), b'>') {
+                return None;
+            }
+            let lo = g.key_lo[f - 1];
+            let w = add_word(&mut g, name.as_slice());
+            if w > lo && !before(&g, w - 1, w) {
+                return None;
+            }
+            // `add_word` changed `g`, so the bounds are checked again here
+            if w < lo || w - lo >= MAX_KEYS || w >= g.kind.len() || f > g.key_hi.len() || f > g.required.len() {
+                return None;
+            }
+            let bit = w - lo;
+            g.key_hi[f - 1] = w.saturating_add(1);
+            g.kind[w] = kind;
+            if req == b'1' {
+                g.required[f - 1] = g.required[f - 1] | (1u64 << bit);
+            }
+        }
+        at = if end >= at { end.saturating_add(1) } else { at.saturating_add(1) };
+    }
+    let keys_hi = g.word_at.len();
+    // Pass 3: each enum key's words. The k-th key line is word keys_lo + k
+    let mut key = keys_lo;
+    let mut seen: usize = 0;
+    at = 0;
+    while at < s.len() {
+        let end = line_end(s, at);
+        if end >= s.len() {
+            return None;
+        }
+        let first = s[at];
+        if first == b'K' {
+            key = keys_lo.saturating_add(seen);
+            seen = seen.saturating_add(1);
+            let here = g.word_at.len();
+            if key >= g.enum_lo.len() || key >= g.enum_hi.len() {
+                return None;
+            }
+            g.enum_lo[key] = here;
+            g.enum_hi[key] = here;
+        } else if first == b'E' {
+            if seen == 0 || key >= g.kind.len() || key >= g.enum_lo.len() || key >= g.enum_hi.len() {
+                return None;
+            }
+            if g.kind[key] != T_ENUM {
+                return None;
+            }
+            let word = piece(s, at.saturating_add(1), end);
+            if word.len() == 0 {
+                return None;
+            }
+            let lo = g.enum_lo[key];
+            let w = add_word(&mut g, word.as_slice());
+            if w > lo && !before(&g, w - 1, w) {
+                return None;
+            }
+            if key >= g.enum_hi.len() {
+                return None;
+            }
+            g.enum_hi[key] = w.saturating_add(1);
+        }
+        at = if end >= at { end.saturating_add(1) } else { at.saturating_add(1) };
+    }
+    // Every enum key has words
+    let mut k = keys_lo;
+    while k < keys_hi && k < g.kind.len() && k < g.enum_lo.len() && k < g.enum_hi.len() {
+        if g.kind[k] == T_ENUM && g.enum_hi[k] <= g.enum_lo[k] {
+            return None;
+        }
+        k = k.saturating_add(1);
+    }
+    Some(g)
+}
+
+// ---- the automaton ----
+
+/// The state before any output: the first call's head, after its leading line feed.
+fn start() -> [u64; 10]
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut s: [u64; 10] = [0; 10];
+    s[MODE] = M_LIT;
+    s[WORD] = W_HEAD as u64;
+    s[POS] = 1;
+    s
+}
+
+fn dead(mut s: [u64; 10]) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    s[MODE] = M_DEAD;
+    s
+}
+
+/// Reading fixed word `w`, its byte `pos` next.
+fn to_word(mut s: [u64; 10], w: usize, pos: usize) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    s[MODE] = M_LIT;
+    s[WORD] = w as u64;
+    s[POS] = pos as u64;
+    s
+}
+
+/// What follows fixed word `w` once all of it is read.
+fn after_word(g: &Grammar, mut s: [u64; 10], w: usize) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    s[POS] = 0;
+    if w == W_HEAD {
+        s[MODE] = M_NAME;
+        s[LO] = g.names_lo as u64;
+        s[HI] = g.names_hi as u64;
+    } else if w == W_NAME_NL || w == W_CLOSER {
+        s[MODE] = M_PSTART;
+    } else if w == W_POPEN {
+        let f = s[FUNC] as usize;
+        if f >= g.key_lo.len() || f >= g.key_hi.len() {
+            return dead(s);
+        }
+        s[MODE] = M_KEY;
+        s[LO] = g.key_lo[f] as u64;
+        s[HI] = g.key_hi[f] as u64;
+    } else if w == W_KEY_NL {
+        let k = s[KEY] as usize;
+        if k >= g.kind.len() || k >= g.enum_lo.len() || k >= g.enum_hi.len() {
+            return dead(s);
+        }
+        let kind = g.kind[k];
+        if kind == T_INTEGER {
+            s[MODE] = M_INT;
+        } else if kind == T_BOOLEAN {
+            s[MODE] = M_WORD;
+            s[LO] = W_FALSE as u64;
+            s[HI] = W_FALSE.saturating_add(2) as u64;
+        } else if kind == T_ENUM {
+            s[MODE] = M_WORD;
+            s[LO] = g.enum_lo[k] as u64;
+            s[HI] = g.enum_hi[k] as u64;
+        } else {
+            s[MODE] = M_STR;
+            s[NL] = 0;
+            s[NL_LT] = 0;
+        }
+    } else if w == W_FCLOSE {
+        s[MODE] = M_DONE;
+    } else {
+        return dead(s);
+    }
+    s
+}
+
+/// Whether key word `k` of the state's function is not used yet.
+fn unused(g: &Grammar, s: [u64; 10], k: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let f = s[FUNC] as usize;
+    if f >= g.key_lo.len() || k < g.key_lo[f] {
+        return false;
+    }
+    let bit = k - g.key_lo[f];
+    if bit >= MAX_KEYS {
+        return false;
+    }
+    (s[USED] >> bit) & 1 == 0
+}
+
+/// Whether a key of [lo, hi) is not used yet.
+fn any_unused(g: &Grammar, s: [u64; 10], lo: usize, hi: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut k = lo;
+    while k < hi {
+        if unused(g, s, k) {
+            return true;
+        }
+        k = k.saturating_add(1);
+    }
+    false
+}
+
+/// One byte of a name, a key or a value word. A name or key ends at `>`, a value word at a line feed.
+fn choose(g: &Grammar, mut s: [u64; 10], c: u8) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mode = s[MODE];
+    let lo = s[LO] as usize;
+    let hi = s[HI] as usize;
+    let pos = s[POS] as usize;
+    let end = if mode == M_WORD { b'\n' } else { b'>' };
+    if c == end && pos > 0 && lo < hi && wlen(g, lo) == pos {
+        // The word typed so far is whole (the first of the range, as it sorts first), and this byte ends it
+        if mode == M_NAME {
+            if lo < g.names_lo {
+                return dead(s);
+            }
+            s[FUNC] = (lo - g.names_lo) as u64;
+            s[USED] = 0;
+            return to_word(s, W_NAME_NL, 0);
+        }
+        if mode == M_KEY {
+            let f = s[FUNC] as usize;
+            if !unused(g, s, lo) || f >= g.key_lo.len() || lo < g.key_lo[f] {
+                return dead(s);
+            }
+            let bit = lo - g.key_lo[f];
+            if bit >= MAX_KEYS {
+                return dead(s);
+            }
+            s[USED] = s[USED] | (1u64 << bit);
+            s[KEY] = lo as u64;
+            return to_word(s, W_KEY_NL, 0);
+        }
+        return to_word(s, W_CLOSER, 1);
+    }
+    let (a, b) = narrow(g, lo, hi, pos, c);
+    if a >= b {
+        return dead(s);
+    }
+    if mode == M_KEY && !any_unused(g, s, a, b) {
+        return dead(s);
+    }
+    s[LO] = a as u64;
+    s[HI] = b as u64;
+    s[POS] = pos.saturating_add(1) as u64;
+    s
+}
+
+/// One byte of `<parameter=` (only while a key is left) or `</function>` (only once every required key is used).
+/// One of them is always open, so `<` always fits.
+fn pstart(g: &Grammar, mut s: [u64; 10], c: u8) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if s[POS] == 0 {
+        if c == b'<' {
+            s[POS] = 1;
+            return s;
+        }
+        return dead(s);
+    }
+    let f = s[FUNC] as usize;
+    if f >= g.key_lo.len() || f >= g.key_hi.len() || f >= g.required.len() {
+        return dead(s);
+    }
+    if c == b'p' && any_unused(g, s, g.key_lo[f], g.key_hi[f]) {
+        return to_word(s, W_POPEN, 2);
+    }
+    if c == b'/' && g.required[f] & !s[USED] == 0 {
+        return to_word(s, W_FCLOSE, 2);
+    }
+    dead(s)
+}
+
+/// One byte of an integer value: a minus sign at most, digits, then the line feed of the closer.
+fn integer(mut s: [u64; 10], c: u8) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if c >= b'0' && c <= b'9' {
+        s[POS] = 2;
+        return s;
+    }
+    if c == b'-' && s[POS] == 0 {
+        s[POS] = 1;
+        return s;
+    }
+    if c == b'\n' && s[POS] == 2 {
+        return to_word(s, W_CLOSER, 1);
+    }
+    dead(s)
+}
+
+/// One byte of a string value. It may hold anything but the four patterns; `</parameter>` right after a line feed
+/// ends it (that line feed and the pattern are the closer's first 13 bytes).
+fn string(g: &Grammar, mut s: [u64; 10], c: u8) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let pos = s[POS] as usize;
+    if pos > 0 {
+        let (a, b) = narrow(g, s[LO] as usize, s[HI] as usize, pos, c);
+        if a < b {
+            let next = pos.saturating_add(1);
+            if wlen(g, a) == next {
+                if a == W_PARAM_END && s[NL_LT] == 1 {
+                    return to_word(s, W_CLOSER, 13);
+                }
+                return dead(s);
+            }
+            s[LO] = a as u64;
+            s[HI] = b as u64;
+            s[POS] = next as u64;
+            s[NL] = 0;
+            return s;
+        }
+    }
+    // No pattern goes on: `<` starts a new one (no pattern holds `<` past its first byte)
+    if c == b'<' {
+        s[NL_LT] = s[NL];
+        s[POS] = 1;
+        s[LO] = W_PATTERNS as u64;
+        s[HI] = W_PATTERNS.saturating_add(4) as u64;
+    } else {
+        s[POS] = 0;
+    }
+    s[NL] = if c == b'\n' { 1 } else { 0 };
+    s
+}
+
+/// The state after byte `c`.
+fn step(g: &Grammar, s: [u64; 10], c: u8) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mode = s[MODE];
+    if mode == M_LIT {
+        let w = s[WORD] as usize;
+        let pos = s[POS] as usize;
+        if wbyte(g, w, pos) != c as u64 {
+            return dead(s);
+        }
+        let next = pos.saturating_add(1);
+        if next < wlen(g, w) {
+            return to_word(s, w, next);
+        }
+        return after_word(g, s, w);
+    }
+    if mode == M_NAME || mode == M_KEY || mode == M_WORD {
+        return choose(g, s, c);
+    }
+    if mode == M_PSTART {
+        return pstart(g, s, c);
+    }
+    if mode == M_STR {
+        return string(g, s, c);
+    }
+    if mode == M_INT {
+        return integer(s, c);
+    }
+    if mode == M_DONE && c == b'\n' {
+        return to_word(s, W_HEAD, 1);
+    }
+    dead(s)
+}
+
+/// The state after `bytes` (it stays dead once dead).
+fn walk(g: &Grammar, s: [u64; 10], bytes: &[u8]) -> [u64; 10]
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut t = s;
+    for &c in bytes {
+        t = step(g, t, c);
+        if t[MODE] == M_DEAD {
+            return t;
+        }
+    }
+    t
+}
+
+// ---- the vocabulary ----
+
+/// An added token's id, or NO_ID.
+fn id_or_none(x: Option<u32>) -> u64
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match x {
+        Some(i) => i as u64,
+        None => NO_ID,
+    }
+}
+
+/// Whether the `n` bytes of `bytes` from `from` hold `>` or `=`.
+fn may_close(bytes: &[u8], from: usize, n: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let at = from.saturating_add(i);
+        if at >= bytes.len() {
+            return false;
+        }
+        if bytes[at] == b'>' || bytes[at] == b'=' {
+            return true;
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Every ordinary token's bytes, grouped by first byte (a counting sort), read once at start.
+fn vocab(t: &Tables) -> Vocab
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut v = Vocab {
+        bytes: Vec::new(),
+        at: Vec::new(),
+        len: Vec::new(),
+        by_first: Vec::new(),
+        first_at: Vec::new(),
+        closing: Vec::new(),
+        open_id: id_or_none(bpe::added_id(t, b"<tool_call>")),
+        close_id: id_or_none(bpe::added_id(t, b"</tool_call>")),
+        stop_a: id_or_none(bpe::added_id(t, b"<|im_end|>")),
+        stop_b: id_or_none(bpe::added_id(t, b"<|endoftext|>")),
+    };
+    let n = t.n_vocab;
+    let mut count: [usize; 256] = [0; 256];
+    let mut id: usize = 0;
+    while id < n {
+        let start = v.bytes.len();
+        let one: [u32; 1] = [(id % 4294967296) as u32];
+        let _ = bpe::decode(t, &one, &mut v.bytes);
+        let got = v.bytes.len().saturating_sub(start);
+        v.at.push(start);
+        v.len.push(got);
+        if got > 0 && start < v.bytes.len() {
+            let b = v.bytes[start] as usize;
+            if b < 256 {
+                count[b] = count[b].saturating_add(1);
+            }
+        }
+        id = id.saturating_add(1);
+    }
+    let mut total: usize = 0;
+    let mut b: usize = 0;
+    while b < 256 {
+        v.first_at.push(total);
+        total = total.saturating_add(count[b]);
+        b = b.saturating_add(1);
+    }
+    v.first_at.push(total);
+    let mut next: [usize; 256] = [0; 256];
+    b = 0;
+    while b < 256 && b < v.first_at.len() {
+        next[b] = v.first_at[b];
+        b = b.saturating_add(1);
+    }
+    let mut fill: usize = 0;
+    while fill < total {
+        v.by_first.push(0);
+        fill = fill.saturating_add(1);
+    }
+    id = 0;
+    while id < n {
+        let from = if id < v.at.len() { v.at[id] } else { 0 };
+        let got = if id < v.len.len() { v.len[id] } else { 0 };
+        if got > 0 && from < v.bytes.len() {
+            let first = v.bytes[from] as usize;
+            if first < 256 {
+                let slot = next[first];
+                if slot < v.by_first.len() {
+                    v.by_first[slot] = (id % 4294967296) as u32;
+                    next[first] = slot.saturating_add(1);
+                }
+            }
+            if may_close(v.bytes.as_slice(), from, got) {
+                v.closing.push((id % 4294967296) as u32);
+            }
+        }
+        id = id.saturating_add(1);
+    }
+    v
+}
+
+/// Whether token `id` keeps the output valid after state `s`.
+fn fits(g: &Grammar, v: &Vocab, s: [u64; 10], id: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if id >= v.at.len() || id >= v.len.len() {
+        return false;
+    }
+    let from = v.at[id];
+    let n = v.len[id];
+    if n == 0 {
+        return false;
+    }
+    let mut t = s;
+    let mut i: usize = 0;
+    while i < n {
+        let at = from.saturating_add(i);
+        if at >= v.bytes.len() {
+            return false;
+        }
+        t = step(g, t, v.bytes[at]);
+        if t[MODE] == M_DEAD {
+            return false;
+        }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+// ---- the mask ----
+
+fn set_bit(mask: &mut Vec<u8>, id: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let byte = (id / 8) as usize;
+    if byte < mask.len() {
+        let one: u8 = 1 << ((id % 8) as u8);
+        mask[byte] = mask[byte] | one;
+    }
+}
+
+fn clear_bit(mask: &mut Vec<u8>, id: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let byte = (id / 8) as usize;
+    if byte < mask.len() {
+        let one: u8 = 1 << ((id % 8) as u8);
+        mask[byte] = mask[byte] & !one;
+    }
+}
+
+/// Sets the bits of ids [0, top).
+fn set_first(mask: &mut Vec<u8>, top: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let full = (top / 8) as usize;
+    let mut k: usize = 0;
+    while k < full && k < mask.len() {
+        mask[k] = 255;
+        k = k.saturating_add(1);
+    }
+    let mut id = top - top % 8;
+    while id < top {
+        set_bit(mask, id);
+        id = id.saturating_add(1);
+    }
+}
+
+/// The mask for state `s`, over `width` ids. In a string value every ordinary token fits but those that may finish a
+/// pattern, which are walked; elsewhere only the tokens whose first byte fits are walked.
+fn mask_for(g: &Grammar, v: &Vocab, s: [u64; 10], width: u64) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let n_bytes = (width.saturating_add(7) / 8) as usize;
+    let mut mask: Vec<u8> = Vec::new();
+    let mut z: usize = 0;
+    while z < n_bytes {
+        mask.push(0);
+        z = z.saturating_add(1);
+    }
+    let n = v.at.len() as u64;
+    let top = if n < width { n } else { width };
+    if s[MODE] == M_STR {
+        set_first(&mut mask, top);
+        let closing = v.closing.as_slice();
+        let mut j: usize = 0;
+        while j < closing.len() {
+            let id = closing[j];
+            if !fits(g, v, s, id as usize) {
+                clear_bit(&mut mask, id as u64);
+            }
+            j = j.saturating_add(1);
+        }
+    } else {
+        let mut c: usize = 0;
+        while c < 256 {
+            let t = step(g, s, (c % 256) as u8);
+            if t[MODE] != M_DEAD && c.saturating_add(1) < v.first_at.len() {
+                let mut k = v.first_at[c];
+                let end = v.first_at[c.saturating_add(1)];
+                while k < end && k < v.by_first.len() {
+                    let id = v.by_first[k] as u64;
+                    if id < top && fits(g, v, s, id as usize) {
+                        set_bit(&mut mask, id);
+                    }
+                    k = k.saturating_add(1);
+                }
+            }
+            c = c.saturating_add(1);
+        }
+        // The added call tokens, by their text
+        if v.open_id < width && walk(g, s, b"<tool_call>")[MODE] != M_DEAD {
+            set_bit(&mut mask, v.open_id);
+        }
+        if v.close_id < width && walk(g, s, b"</tool_call>")[MODE] != M_DEAD {
+            set_bit(&mut mask, v.close_id);
+        }
+    }
+    if s[MODE] == M_DONE {
+        if v.stop_a < width {
+            set_bit(&mut mask, v.stop_a);
+        }
+        if v.stop_b < width {
+            set_bit(&mut mask, v.stop_b);
+        }
+    }
+    mask
+}
+
+// ---- replies ----
+
+/// Appends `n` as 8 bytes, least significant first.
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k = k.saturating_add(1);
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+fn refuse(reply: &mut Vec<u8>, reason: u8)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    reply.push(b'X');
+    reply.push(reason);
+}
+
+/// The 8-byte little-endian number at the front of `bytes`, or `None` when there are fewer than 8 bytes.
+fn read_u64(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if bytes.len() < 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// An `M` request: the width, the schema and the text so far.
+fn mask_reply(v: &Vocab, body: &[u8], reply: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if body.len() < 16 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let (head, rest) = body.split_at(8);
+    let Some(width) = read_u64(head) else {
+        refuse(reply, NOT_REQUEST);
+        return;
+    };
+    if width > MAX_WIDTH {
+        refuse(reply, TOO_WIDE);
+        return;
+    }
+    let (head2, tail) = rest.split_at(8);
+    let Some(len64) = read_u64(head2) else {
+        refuse(reply, NOT_REQUEST);
+        return;
+    };
+    if len64 > tail.len() as u64 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let (schema, text) = tail.split_at(len64 as usize);
+    let Some(g) = compile(schema) else {
+        refuse(reply, BAD_SCHEMA);
+        return;
+    };
+    let s = walk(&g, start(), text);
+    if s[MODE] == M_DEAD {
+        refuse(reply, NOT_PREFIX);
+        return;
+    }
+    let mask = mask_for(&g, v, s, width);
+    reply.push(b'M');
+    push_bytes(reply, mask.as_slice());
+}
+
+/// An `A` request: the schema and a text, and whether the text is whole calls.
+fn accept_reply(body: &[u8], reply: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if body.len() < 8 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let (head, tail) = body.split_at(8);
+    let Some(len64) = read_u64(head) else {
+        refuse(reply, NOT_REQUEST);
+        return;
+    };
+    if len64 > tail.len() as u64 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let (schema, text) = tail.split_at(len64 as usize);
+    let Some(g) = compile(schema) else {
+        refuse(reply, BAD_SCHEMA);
+        return;
+    };
+    let s = walk(&g, start(), text);
+    if s[MODE] == M_DEAD {
+        refuse(reply, NOT_PREFIX);
+        return;
+    }
+    reply.push(b'A');
+    reply.push(if s[MODE] == M_DONE { 1 } else { 0 });
+}
+
+fn reply_to(v: &Vocab, request: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut reply: Vec<u8> = Vec::new();
+    if request.len() == 0 {
+        refuse(&mut reply, NOT_REQUEST);
+        return reply;
+    }
+    let code = request[0];
+    let (_, body) = request.split_at(1);
+    if code == b'M' {
+        mask_reply(v, body, &mut reply);
+    } else if code == b'A' {
+        accept_reply(body, &mut reply);
+    } else {
+        refuse(&mut reply, NOT_REQUEST);
+    }
+    reply
+}
+
+/// Answers every complete request at the front of `pending`. Gives the framed replies, how many bytes of `pending`
+/// they used, and whether the stream is broken (a request length past the cap).
+fn answer_ready(v: &Vocab, pending: &[u8]) -> (Vec<u8>, usize, bool)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut replies: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while at < pending.len() && pending.len() - at >= 8 {
+        let (_, rest) = pending.split_at(at);
+        let (header, body) = rest.split_at(8);
+        let Some(len64) = read_u64(header) else {
+            return (replies, at, true);
+        };
+        if len64 > MAX_REQUEST {
+            return (replies, at, true);
+        }
+        let len = len64 as usize;
+        if len > body.len() {
+            break;
+        }
+        let (record, _) = body.split_at(len);
+        let reply = reply_to(v, record);
+        push_u64(&mut replies, reply.len() as u64);
+        push_bytes(&mut replies, reply.as_slice());
+        at = at.saturating_add(8).saturating_add(len);
+    }
+    (replies, at, false)
+}
+
+/// The bytes of `pending` from `used` on.
+fn rest_of(pending: &[u8], used: usize) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest: Vec<u8> = Vec::new();
+    if used <= pending.len() {
+        let (_, tail) = pending.split_at(used);
+        push_bytes(&mut rest, tail);
+    }
+    rest
+}
+
+// ---- input and output ----
+
+/// The table file on descriptor 3, read whole.
+#[unconfined]
+#[partial]
+fn read_tables() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(TABLES, &mut buffer)?;
+        if count == 0 {
+            return Ok(data);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            data.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let data = match read_tables() {
+        Ok(bytes) => bytes,
+        Err(_) => return 3,
+    };
+    let Some(t) = bpe::load(data) else {
+        return 3;
+    };
+    let v = vocab(&t);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(c) => c,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            return if pending.len() == 0 { 0 } else { 1 };
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            pending.push(b);
+        }
+        let (replies, used, broken) = answer_ready(&v, pending.as_slice());
+        if write_all(replies.as_slice()).is_err() {
+            return 2;
+        }
+        if broken {
+            let mut last: Vec<u8> = Vec::new();
+            push_u64(&mut last, 1);
+            last.push(b'B');
+            let _ = write_all(last.as_slice());
+            return 1;
+        }
+        // Only answered requests leave; an unfinished one stays in place, so a long request is never copied per read
+        if used > 0 {
+            pending = rest_of(pending.as_slice(), used);
+        }
+    }
+}

@@ -1,0 +1,10 @@
+"""rattle-agents: eighteen services and two crates, as a Bazel module that uses Rattle's own rules.
+
+scripts/get_rattle.sh puts Rattle's checkout where the override below looks for it.
+"""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "work/rattle-src/rattle",
+)

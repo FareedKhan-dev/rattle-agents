@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.edit_applier.crate.given use
+    apply-given, main-given, push_length-given, read_all-given, read_length-given, reply_to-given, splice-given,
+    write_all-given
+from Rattle.edit_applier.specs use Seen
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- The three copies: what is in `out` and what is left is all the text so far.
+abbrev pub splice {𝓁} : splice-given {𝓁, _}
+splice = record {
+  loop-x = λ now. now.out ++ now.x-iterator ≡ now.front.now;
+  loop-y = λ now. now.out ++ now.y-iterator ≡ now.front.now ++ now.new.now;
+  loop-z = λ now. now.out ++ now.z-iterator ≡ now.front.now ++ now.new.now ++ now.back.now;
+}
+
+-- The scan: every place below `at` has been looked at, and `found` says what was seen.
+abbrev pub apply {𝓁} : apply-given {𝓁, _}
+apply = record {
+  loop-at = λ now.
+    (now.at ≤ now.last + 1) × (now.last + length now.old.now ≡ length now.text.now)
+    × Seen now.text.now now.old.now now.at now.found;
+  loop-at-measure = λ now. now.last + 1 - now.at;
+}
+
+abbrev pub read_length {𝓁} : read_length-given {𝓁, _}
+read_length = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub push_length {𝓁} : push_length-given {𝓁, _}
+push_length = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+-- The shell's loops keep only what their calls need: a read needs a buffer that is not empty.
+abbrev pub read_all {𝓁} : read_all-given {𝓁, _}
+read_all = record {
+  loop-count = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}
+
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record { loop-bytes = λ now. ⊤ }
+
+abbrev pub reply_to {𝓁} : reply_to-given {𝓁, _}
+reply_to = record { loop-b = λ now. ⊤ }
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record { loop-rest = λ now. ⊤ }

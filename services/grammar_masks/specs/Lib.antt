@@ -1,0 +1,3 @@
+-- The grammar masks state their promises in their code: a total grammar, automaton and request handler, and the
+-- limit on `main`'s system calls. Nothing more is needed here. That every allowed token keeps the text a valid
+-- start of calls is tested, not proved.

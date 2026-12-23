@@ -1,0 +1,46 @@
+[
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "the word range scan forgets its upper end, so a byte no word holds scans forever",
+    "expect": "answer narrow",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while a < hi && wbyte(g, a, pos) != want {\n",
+        "new": "    while wbyte(g, a, pos) != want {\n"
+      }
+    ]
+  },
+  {
+    "what": "the mask sets a bit without checking the mask's length",
+    "expect": "in set_bit",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    let byte = (id / 8) as usize;\n    if byte < mask.len() {\n        let one: u8 = 1 << ((id % 8) as u8);\n        mask[byte] = mask[byte] | one;\n",
+        "new": "    let byte = (id / 8) as usize;\n    if true {\n        let one: u8 = 1 << ((id % 8) as u8);\n        mask[byte] = mask[byte] | one;\n"
+      }
+    ]
+  },
+  {
+    "what": "a token id cast to 32 bits without being reduced first",
+    "expect": "in vocab",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "                    v.by_first[slot] = (id % 4294967296) as u32;\n",
+        "new": "                    v.by_first[slot] = id as u32;\n"
+      }
+    ]
+  }
+]

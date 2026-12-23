@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The grammar masks: no request can crash them, their work always ends, and they only read and write.
+# `bazel build //services/grammar_masks` succeeds only when every proof checks.
+rattle_binary(
+    name = "grammar_masks",
+    o3 = True,
+    deps = [
+        "//crates/bpe",
+        "@rattle//library/std",
+    ],
+)

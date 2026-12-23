@@ -1,0 +1,4 @@
+-- The memory index states its promises in its code: totality and each worker's limit. That its top k
+-- equal a brute-force ranking is tested, not proved.
+
+from Prim.Native.Nat use ℕ

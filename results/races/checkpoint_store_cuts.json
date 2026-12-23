@@ -1,0 +1,150 @@
+{
+ "trials_each": 1000,
+ "seed": 3,
+ "stores": {
+  "rattle": {
+   "consistent": 1000,
+   "lost": 0,
+   "torn": 0,
+   "cut_during_the_save": 647,
+   "said_saved": 353,
+   "by_cut": {
+    "after rename": {
+     "consistent": 115
+    },
+    "before fsync": {
+     "consistent": 115
+    },
+    "before write": {
+     "consistent": 125
+    },
+    "exit the save": {
+     "consistent": 124
+    },
+    "after fsync": {
+     "consistent": 106
+    },
+    "after fsync of the folder": {
+     "consistent": 121
+    },
+    "after write": {
+     "consistent": 82
+    },
+    "before fsync of the folder": {
+     "consistent": 108
+    },
+    "before rename": {
+     "consistent": 104
+    }
+   }
+  },
+  "p_full": {
+   "consistent": 1000,
+   "lost": 0,
+   "torn": 0,
+   "cut_during_the_save": 647,
+   "said_saved": 353,
+   "by_cut": {
+    "after rename": {
+     "consistent": 115
+    },
+    "before fsync": {
+     "consistent": 115
+    },
+    "before write": {
+     "consistent": 125
+    },
+    "exit the save": {
+     "consistent": 124
+    },
+    "after fsync": {
+     "consistent": 106
+    },
+    "after fsync of the folder": {
+     "consistent": 121
+    },
+    "after write": {
+     "consistent": 82
+    },
+    "before fsync of the folder": {
+     "consistent": 108
+    },
+    "before rename": {
+     "consistent": 104
+    }
+   }
+  },
+  "t_nosync": {
+   "consistent": 311,
+   "lost": 0,
+   "torn": 689,
+   "cut_during_the_save": 426,
+   "said_saved": 574,
+   "by_cut": {
+    "after rename": {
+     "torn": 115
+    },
+    "before fsync": {
+     "torn": 115
+    },
+    "before write": {
+     "consistent": 125
+    },
+    "exit the save": {
+     "torn": 124
+    },
+    "after fsync": {
+     "torn": 106
+    },
+    "after fsync of the folder": {
+     "torn": 121
+    },
+    "after write": {
+     "consistent": 82
+    },
+    "before fsync of the folder": {
+     "torn": 108
+    },
+    "before rename": {
+     "consistent": 104
+    }
+   }
+  },
+  "t_filesync": {
+   "consistent": 1000,
+   "lost": 0,
+   "torn": 0,
+   "cut_during_the_save": 647,
+   "said_saved": 353,
+   "by_cut": {
+    "after rename": {
+     "consistent": 115
+    },
+    "before fsync": {
+     "consistent": 115
+    },
+    "before write": {
+     "consistent": 125
+    },
+    "exit the save": {
+     "consistent": 124
+    },
+    "after fsync": {
+     "consistent": 106
+    },
+    "after fsync of the folder": {
+     "consistent": 121
+    },
+    "after write": {
+     "consistent": 82
+    },
+    "before fsync of the folder": {
+     "consistent": 108
+    },
+    "before rename": {
+     "consistent": 104
+    }
+   }
+  }
+ }
+}

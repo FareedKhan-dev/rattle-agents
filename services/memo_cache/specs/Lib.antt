@@ -1,0 +1,4 @@
+-- The memo cache states its promises in its code: `Usage`'s invariant (stored bytes at most the cap), the
+-- total canonical writer, and each worker's limit. Nothing more is needed here.
+
+from Prim.Native.Nat use ℕ

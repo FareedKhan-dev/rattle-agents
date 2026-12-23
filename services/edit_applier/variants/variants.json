@@ -1,0 +1,57 @@
+[
+  {
+    "what": "a splice that copies the front again instead of the back",
+    "expect": "in splice",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    for &z in back {\n",
+        "new": "    for &z in front {\n"
+      }
+    ]
+  },
+  {
+    "what": "accepting an ambiguous edit at its first match",
+    "expect": "in apply",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "                Some(_) => return Err(Miss::Ambiguous),\n",
+        "new": "                Some(_) => {}\n"
+      }
+    ]
+  },
+  {
+    "what": "a scan that stops one place early",
+    "expect": "in apply",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while at <= last {\n",
+        "new": "    while at < last {\n"
+      }
+    ]
+  },
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "harmless: a type written out",
+    "expect": "",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    let (_, back) = rest.split_at(count);\n    let mut out = Vec::new();\n",
+        "new": "    let (_, back) = rest.split_at(count);\n    let mut out: Vec<u8> = Vec::new();\n"
+      }
+    ]
+  }
+]

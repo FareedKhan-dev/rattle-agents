@@ -1,0 +1,55 @@
+{
+ "seed": 3,
+ "sqlite": "3.45.1",
+ "bm25s": "0.3.17",
+ "sizes": {
+  "10000": {
+   "ours_load_s": 0.52,
+   "ours": {
+    "runs": 200,
+    "median_ms": 0.105,
+    "p99_ms": 0.166,
+    "question_alone_median_ms": 0.054
+   },
+   "ours_against_brute_force": {
+    "questions": 20,
+    "different": 0
+   },
+   "fts5_load_s": 0.06,
+   "fts5": {
+    "runs": 200,
+    "median_ms": 0.622,
+    "p99_ms": 6.615
+   },
+   "bm25s": {
+    "runs": 5,
+    "median_ms": 221.64,
+    "p99_ms": 234.759
+   }
+  },
+  "100000": {
+   "ours_load_s": 5.16,
+   "ours": {
+    "runs": 200,
+    "median_ms": 0.132,
+    "p99_ms": 0.221,
+    "question_alone_median_ms": 0.084
+   },
+   "ours_against_brute_force": {
+    "questions": 20,
+    "different": 0
+   },
+   "fts5_load_s": 0.79,
+   "fts5": {
+    "runs": 200,
+    "median_ms": 4.156,
+    "p99_ms": 19.378
+   },
+   "bm25s": {
+    "runs": 5,
+    "median_ms": 2261.334,
+    "p99_ms": 2267.851
+   }
+  }
+ }
+}

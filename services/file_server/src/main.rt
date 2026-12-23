@@ -1,0 +1,1357 @@
+//! The workspace file server: the file tools of the MCP filesystem server, over stdio, held inside one
+//! directory by the kernel instead of by path checks.
+//!
+//! What the verdict claims:
+//! - `main` never panics, and its only system calls are reads, writes, `openat2`, `close`, `statx`,
+//!   `getdents64`, `mkdirat`, `renameat2` and the heap's own. No socket call is among them, so the server cannot
+//!   send a file anywhere but to its own standard output.
+//! - tested, not proved: the first open is of the root path given as the first argument, and every later open is
+//!   `openat2` from that descriptor with `RESOLVE_BENEATH` and `RESOLVE_NO_MAGICLINKS`; `mkdirat`, `renameat2`
+//!   and `statx` take a descriptor such an open gave, plus one plain name (or the empty name, for the descriptor
+//!   itself).
+//!
+//! The kernel's `RESOLVE_BENEATH` refuses any path that leaves the root, through `..`, an absolute symlink or a
+//! symlink that climbs out (it answers `EXDEV`). That is the trusted part, tested with the published escapes. A path
+//! in a request may be absolute, when it starts with the root's own path at a whole component (so `/w/ab` is not
+//! below `/w/a`), or relative to the root.
+//!
+//! The protocol is MCP over stdio: one JSON-RPC message per line, read as it arrives. The tools take the reference
+//! server's names and arguments: `read_text_file` (and its old name `read_file`), `write_file`, `create_directory`,
+//! `list_directory`, `move_file`, `get_file_info`, `search_files` and `list_allowed_directories`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::os::linux;
+use json::{
+    member, parse, push_decimal, push_string, push_value, string, string_is, unsigned, is_utf8, Doc, NODE_NUMBER,
+    NODE_OBJECT, NODE_STRING, NO_NODE,
+};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// openat2's directory for a path from the working directory (only the root's own open uses it).
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// statx on the descriptor itself, with an empty path.
+const AT_EMPTY_PATH: u32 = 0x1000;
+/// statx's basic fields and the birth time.
+const STATX_WANT: u32 = 0xfff;
+/// A rename that fails when the destination exists.
+const RENAME_NOREPLACE: u32 = 1;
+const DIRECTORY_MODE: u32 = 0o755;
+/// `getdents64`'s type for a directory.
+const DT_DIR: u8 = 4;
+
+// openat2's `open_how`: flags, mode and resolve, 8 bytes each, little-endian. Every open below the root resolves
+// with RESOLVE_NO_MAGICLINKS (0x02) and RESOLVE_BENEATH (0x08), so 0x0a.
+
+/// O_PATH | O_DIRECTORY | O_CLOEXEC, no resolve flags: the root itself, from the working directory.
+const HOW_ROOT: [u8; 24] = [0x00, 0x00, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// O_RDONLY | O_NOCTTY | O_CLOEXEC: a file to read.
+const HOW_READ: [u8; 24] = [0x00, 0x01, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 0];
+/// O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC, mode 0644: a file to write.
+const HOW_WRITE: [u8; 24] = [0x41, 0x03, 0x08, 0, 0, 0, 0, 0, 0xa4, 0x01, 0, 0, 0, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 0];
+/// O_RDONLY | O_DIRECTORY | O_NOCTTY | O_CLOEXEC: a directory to list.
+const HOW_LIST: [u8; 24] = [0x00, 0x01, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 0];
+/// O_PATH | O_DIRECTORY | O_CLOEXEC: a directory to create or rename in.
+const HOW_PARENT: [u8; 24] = [0x00, 0x00, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 0];
+/// O_PATH | O_CLOEXEC: anything, to look at.
+const HOW_LOOK: [u8; 24] = [0x00, 0x00, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 0];
+
+// Which of the opens below the root to make.
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+const LIST: u8 = 3;
+const PARENT: u8 = 4;
+const LOOK: u8 = 5;
+
+// Linux's errors, as calls give them.
+const EIO: isize = -5;
+const E2BIG: isize = -7;
+const EEXIST: isize = -17;
+const EFBIG: isize = -27;
+
+/// The largest file read or written, and the most entries one listing or search keeps, so memory stays bounded.
+const MAX_FILE: usize = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 10000;
+/// How deep a search goes, and the longest pattern it takes.
+const MAX_SEARCH_DEPTH: usize = 32;
+const MAX_PATTERN: usize = 128;
+
+
+/// What a tool call gives back.
+#[derive(Drop)]
+struct Outcome {
+    text: Vec<u8>,
+    error: bool,
+}
+
+// ---- paths ----
+
+/// Appends `bytes` to `out`.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+fn has_zero(bytes: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        if b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `whole` starts with `start`.
+fn starts_with(whole: &[u8], start: &[u8]) -> bool
+    ensures { result ≡ true → length start.now ≤ length whole.now }
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if start.len() > whole.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < start.len() {
+        if whole[i] != start[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `path` without its leading and trailing slashes.
+fn strip_slashes(path: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut start: usize = 0;
+    while start < path.len() && path[start] == b'/' {
+        start += 1;
+    }
+    let mut end = path.len();
+    while end > start && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        out.push(path[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The path below the root that `path` names, with no slash at either end (empty is the root itself). An
+/// absolute path must start with the root's own path at a whole component; a relative one is taken below the
+/// root. A path with a zero byte, or an absolute one elsewhere, gives `None`.
+fn below_root(root: &[u8], path: &[u8]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if has_zero(path) {
+        return None;
+    }
+    if path.len() == 0 || path[0] != b'/' {
+        return Some(strip_slashes(path));
+    }
+    if !starts_with(path, root) {
+        return None;
+    }
+    let (_, rest) = path.split_at(root.len());
+    // `/w/ab` is not below `/w/a` (the root `/` has every absolute path below it)
+    if root.len() > 1 && rest.len() > 0 && rest[0] != b'/' {
+        return None;
+    }
+    Some(strip_slashes(rest))
+}
+
+/// Whether `name` is `.` or `..`.
+fn is_dot_name(name: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if name.len() == 1 {
+        return name[0] == b'.';
+    }
+    name.len() == 2 && name[0] == b'.' && name[1] == b'.'
+}
+
+/// Whether `name` is a plain name: not empty, not `.` or `..`, and with no slash.
+fn is_plain_name(name: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if name.len() == 0 || is_dot_name(name) {
+        return false;
+    }
+    for &b in name {
+        if b == b'/' {
+            return false;
+        }
+    }
+    true
+}
+
+/// A path below the root split into the directory it is in (empty for the root) and its last name, when that
+/// name is plain. The root itself has no last name.
+fn split_last(rel: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    // Back from the end to just past the last slash: 0 when there is none
+    let mut cut = rel.len();
+    while cut > 0 && rel[cut - 1] != b'/' {
+        cut -= 1;
+    }
+    let (parent, name) = if cut > 0 {
+        let (head, tail) = rel.split_at(cut - 1);
+        (head, tail.split_at(1).1)
+    } else {
+        rel.split_at(0)
+    };
+    if !is_plain_name(name) {
+        return None;
+    }
+    let mut p = Vec::new();
+    push_bytes(&mut p, parent);
+    let mut n = Vec::new();
+    push_bytes(&mut n, name);
+    Some((p, n))
+}
+
+/// A path below the root as the string a call takes: `.` for the root, and a zero at the end.
+fn c_path(rel: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if rel.len() == 0 {
+        out.push(b'.');
+    } else {
+        push_bytes(&mut out, rel);
+    }
+    out.push(0);
+    out
+}
+
+/// Whether `bytes` is a string as calls take them: it ends with its only zero, and it is at most 4096 bytes long,
+/// zero included (Linux's longest path).
+fn is_c_string(bytes: &[u8]) -> bool
+    ensures { result ≡ true → specs.is_string bytes.now ≡ true }
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 4096 {
+        return false;
+    }
+    // Past each byte that is not zero, down to the last byte, which must be the zero
+    let mut rest = bytes;
+    while rest.len() > 1 {
+        if rest[0] == 0 {
+            return false;
+        }
+        rest = rest.split_at(1).1;
+    }
+    rest[0] == 0
+}
+
+/// `dir/name`, or `name` when `dir` is empty.
+fn joined(dir: &[u8], name: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    push_bytes(&mut out, dir);
+    if dir.len() > 0 {
+        out.push(b'/');
+    }
+    push_bytes(&mut out, name);
+    out
+}
+
+// ---- calls ----
+
+/// Opens `rel` below the root, as one of `READ`, `WRITE`, `LIST`, `PARENT` and `LOOK`; a descriptor, or minus an
+/// error. Every open here is `openat2` from the root's descriptor, beneath it.
+#[unconfined]
+#[partial]
+fn open_below(root_fd: u32, rel: &[u8], what: u8) -> isize
+    spec { λ run. limited_to (λ _ _ _ _. call_named "openat2" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = c_path(rel);
+    if !is_c_string(path.as_slice()) {
+        return -2;
+    }
+    if what == READ {
+        linux::openat2(root_fd, path.as_slice(), &HOW_READ, 24)
+    } else if what == WRITE {
+        linux::openat2(root_fd, path.as_slice(), &HOW_WRITE, 24)
+    } else if what == LIST {
+        linux::openat2(root_fd, path.as_slice(), &HOW_LIST, 24)
+    } else if what == PARENT {
+        linux::openat2(root_fd, path.as_slice(), &HOW_PARENT, 24)
+    } else {
+        linux::openat2(root_fd, path.as_slice(), &HOW_LOOK, 24)
+    }
+}
+
+/// Closes a descriptor that an open here gave.
+#[unconfined]
+#[partial]
+fn close_fd(fd: isize)
+    spec { λ run. limited_to (λ _ _. call_named "close") this-clauses run }
+{
+    if fd >= 0 && fd <= 0x7fff_ffff {
+        let _ = unsafe { linux::close(fd as u32) };
+    }
+}
+
+/// All of a file's bytes, up to `MAX_FILE`; or minus an error.
+#[unconfined]
+#[partial]
+fn read_fd(fd: u32) -> Result<Vec<u8>, isize>
+    spec { λ run. limited_to (λ _ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = linux::read(fd, &mut buffer);
+        if count < 0 {
+            return Err(count);
+        }
+        if count == 0 {
+            return Ok(data);
+        }
+        let got = count as usize;
+        if got > buffer.len() {
+            return Err(EIO);
+        }
+        if got > MAX_FILE || data.len() > MAX_FILE - got {
+            return Err(EFBIG);
+        }
+        let (part, _) = buffer.split_at(got);
+        push_bytes(&mut data, part);
+    }
+}
+
+/// Writes all of `bytes` to `fd`: 0, or minus an error.
+#[unconfined]
+#[partial]
+fn write_fd(fd: u32, mut bytes: &[u8]) -> isize
+    spec { λ run. limited_to (λ _ _ _. call_named "write") this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = linux::write(fd, bytes);
+        if written < 0 {
+            return written;
+        }
+        if written == 0 {
+            return EIO;
+        }
+        let w = written as usize;
+        if w > bytes.len() {
+            return EIO;
+        }
+        bytes = bytes.split_at(w).1;
+    }
+    0
+}
+
+/// A directory's entries, without `.` and `..`, in the order Linux gives them: their names and their
+/// `getdents64` types, side by side; or minus an error.
+#[unconfined]
+#[partial]
+fn list_fd(fd: u32) -> Result<(Vec<Vec<u8>>, Vec<u8>), isize>
+    spec { λ run. limited_to (λ _ _. call_named "getdents64" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut kinds: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 32768];
+    loop {
+        let count = linux::getdents64(fd, &mut buffer, 32768);
+        if count < 0 {
+            return Err(count);
+        }
+        if count == 0 {
+            return Ok((names, kinds));
+        }
+        let filled = count as usize;
+        if filled > buffer.len() {
+            return Err(EIO);
+        }
+        // Each record: inode (8), offset (8), its length (2), type (1), then the name and a zero
+        let mut at: usize = 0;
+        while at < filled && filled - at >= 19 {
+            let length = buffer[at + 16] as usize + 256 * buffer[at + 17] as usize;
+            if length < 19 || length > filled - at {
+                return Err(EIO);
+            }
+            let mut name = Vec::new();
+            let mut k = at + 19;
+            while k < at + length && buffer[k] != 0 {
+                name.push(buffer[k]);
+                k += 1;
+            }
+            if !is_dot_name(name.as_slice()) {
+                if names.len() >= MAX_ENTRIES {
+                    return Err(E2BIG);
+                }
+                names.push(name);
+                kinds.push(buffer[at + 18]);
+            }
+            at += length;
+        }
+    }
+}
+
+/// `statx` of a descriptor from an open here: its 256-byte record, or minus an error.
+#[unconfined]
+#[partial]
+fn stat_fd(fd: u32) -> Result<[u8; 256], isize>
+    spec { λ run. limited_to (λ _ _. call_named "statx") this-clauses run }
+{
+    let mut record = [0u8; 256];
+    let r = linux::statx(fd, b"\0", AT_EMPTY_PATH, STATX_WANT, &mut record);
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(record)
+}
+
+// ---- tool results ----
+
+fn success(text: Vec<u8>) -> Outcome
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    Outcome { text, error: false }
+}
+
+fn failure(message: &[u8]) -> Outcome
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"Error: ");
+    push_bytes(&mut text, message);
+    Outcome { text, error: true }
+}
+
+/// What an error from a call means, for a reader.
+fn errno_failure(code: isize) -> Outcome
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"Error: ");
+    match code {
+        -2 => push_bytes(&mut text, b"no such file or directory"),
+        -13 => push_bytes(&mut text, b"permission denied"),
+        -17 => push_bytes(&mut text, b"it already exists"),
+        -18 => push_bytes(&mut text, b"the path leaves the workspace"),
+        -20 => push_bytes(&mut text, b"not a directory"),
+        -21 => push_bytes(&mut text, b"it is a directory"),
+        -22 => push_bytes(&mut text, b"invalid argument"),
+        -27 => push_bytes(&mut text, b"the file is too large"),
+        -28 => push_bytes(&mut text, b"no space left"),
+        -36 => push_bytes(&mut text, b"the name is too long"),
+        -39 => push_bytes(&mut text, b"the directory is not empty"),
+        -40 => push_bytes(&mut text, b"too many symbolic links, or a magic link"),
+        -7 => push_bytes(&mut text, b"too many entries"),
+        _ => {
+            push_bytes(&mut text, b"call failed with error ");
+            let n = if code < 0 && code > -100000 { (0 - code) as u64 } else { 0 };
+            push_decimal(&mut text, n);
+        }
+    }
+    Outcome { text, error: true }
+}
+
+fn outside() -> Outcome
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    failure(b"access denied, the path is outside the workspace")
+}
+
+/// Copies `bytes`, with each byte that does not start a valid UTF-8 sequence replaced by U+FFFD.
+fn push_lossy(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let n = sequence_length(bytes, i);
+        if n == 0 {
+            push_bytes(out, b"\xef\xbf\xbd");
+            i += 1;
+        } else {
+            let mut k: usize = 0;
+            while k < n && i + k < bytes.len() {
+                out.push(bytes[i + k]);
+                k += 1;
+            }
+            i += n;
+        }
+    }
+}
+
+/// The length of the valid UTF-8 sequence at `i`, or 0 when there is none (the rules of `json::is_utf8`).
+fn sequence_length(s: &[u8], i: usize) -> usize
+    ensures { (result ≡ 0) ⊎ (i + result ≤ length s.now) }
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if i >= s.len() {
+        return 0;
+    }
+    let b = s[i];
+    let n: usize = if b < 0x80 { 1 } else if b < 0xC2 { 0 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else if b < 0xF5 { 4 } else { 0 };
+    if n == 0 || n > s.len() - i {
+        return 0;
+    }
+    let (_, from) = s.split_at(i);
+    let (sequence, _) = from.split_at(n);
+    if is_utf8(sequence) { n } else { 0 }
+}
+
+// ---- reading request arguments ----
+
+/// The string argument `name`, decoded, when it is there and is a string.
+fn string_argument(doc: &Doc, line: &[u8], arguments: usize, name: &[u8]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let k = member(doc, line, arguments, name);
+    if k >= doc.nodes.len() || doc.nodes[k].kind != NODE_STRING {
+        return None;
+    }
+    Some(string(line, doc.nodes[k]))
+}
+
+/// The whole-number argument `name`: `Ok(None)` when it is absent, `Err` when it is there but is not a whole
+/// number from 0 to 2^64 - 1.
+fn count_argument(doc: &Doc, line: &[u8], arguments: usize, name: &[u8]) -> Result<Option<u64>, ()>
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let k = member(doc, line, arguments, name);
+    if k >= doc.nodes.len() {
+        return Ok(None);
+    }
+    if doc.nodes[k].kind != NODE_NUMBER {
+        return Err(());
+    }
+    match unsigned(line, doc.nodes[k]) {
+        Some(v) => Ok(Some(v)),
+        None => Err(()),
+    }
+}
+
+// ---- the tools ----
+
+/// The first `head` or the last `tail` lines of `text`, joined by newlines, as the reference server gives them.
+fn some_lines(text: &[u8], head: Option<u64>, tail: Option<u64>) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    // Line starts and ends; a final newline does not start another line
+    let mut starts: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < text.len() {
+        if text[i] == b'\n' {
+            starts.push(start);
+            ends.push(i);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < text.len() {
+        starts.push(start);
+        ends.push(text.len());
+    }
+    let lines = starts.len();
+    let mut first: usize = 0;
+    let mut last: usize = lines;
+    match head {
+        Some(h) => {
+            if h < lines as u64 {
+                last = h as usize;
+            }
+        }
+        None => match tail {
+            Some(t) => {
+                if t < lines as u64 {
+                    first = lines - t as usize;
+                }
+            }
+            None => {}
+        },
+    }
+    let mut out = Vec::new();
+    let mut k = first;
+    while k < last && k < starts.len() && k < ends.len() {
+        if k > first {
+            out.push(b'\n');
+        }
+        let mut j = starts[k];
+        while j < ends[k] && j < text.len() {
+            out.push(text[j]);
+            j += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn tool_read(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "read" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = match string_argument(doc, line, arguments, b"path") {
+        Some(p) => p,
+        None => return failure(b"path is required"),
+    };
+    let head = match count_argument(doc, line, arguments, b"head") {
+        Ok(h) => h,
+        Err(_) => return failure(b"head must be a whole number"),
+    };
+    let tail = match count_argument(doc, line, arguments, b"tail") {
+        Ok(t) => t,
+        Err(_) => return failure(b"tail must be a whole number"),
+    };
+    if head.is_some() && tail.is_some() {
+        return failure(b"head and tail cannot both be given");
+    }
+    let rel = match below_root(root, path.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    let fd = open_below(root_fd, rel.as_slice(), READ);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return errno_failure(fd);
+    }
+    let data = read_fd(fd as u32);
+    close_fd(fd);
+    let bytes = match data {
+        Ok(d) => d,
+        Err(e) => return errno_failure(e),
+    };
+    if !is_utf8(bytes.as_slice()) {
+        return failure(b"the file is not UTF-8 text");
+    }
+    if head.is_none() && tail.is_none() {
+        return success(bytes);
+    }
+    success(some_lines(bytes.as_slice(), head, tail))
+}
+
+#[unconfined]
+#[partial]
+fn tool_write(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "write" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = match string_argument(doc, line, arguments, b"path") {
+        Some(p) => p,
+        None => return failure(b"path is required"),
+    };
+    let content = match string_argument(doc, line, arguments, b"content") {
+        Some(c) => c,
+        None => return failure(b"content is required"),
+    };
+    if content.len() > MAX_FILE {
+        return errno_failure(EFBIG);
+    }
+    let rel = match below_root(root, path.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    if rel.len() == 0 {
+        return errno_failure(-21);
+    }
+    let fd = open_below(root_fd, rel.as_slice(), WRITE);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return errno_failure(fd);
+    }
+    let r = write_fd(fd as u32, content.as_slice());
+    close_fd(fd);
+    if r < 0 {
+        return errno_failure(r);
+    }
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"Successfully wrote to ");
+    push_lossy(&mut text, path.as_slice());
+    success(text)
+}
+
+#[unconfined]
+#[partial]
+fn tool_mkdir(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "mkdirat" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = match string_argument(doc, line, arguments, b"path") {
+        Some(p) => p,
+        None => return failure(b"path is required"),
+    };
+    let rel = match below_root(root, path.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    // Each name in turn, made in the directory before it
+    let mut parent: Vec<u8> = Vec::new();
+    let mut name: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i <= rel.len() {
+        let at_end = i == rel.len();
+        if at_end || rel[i] == b'/' {
+            if name.len() > 0 {
+                if !is_plain_name(name.as_slice()) {
+                    return failure(b"a name in the path is . or ..");
+                }
+                let dir = open_below(root_fd, parent.as_slice(), PARENT);
+                if dir < 0 || dir > 0x7fff_ffff {
+                    return errno_failure(dir);
+                }
+                let c_name = c_path(name.as_slice());
+                let r = if is_c_string(c_name.as_slice()) {
+                    linux::mkdirat(dir as u32, c_name.as_slice(), DIRECTORY_MODE)
+                } else {
+                    -2
+                };
+                close_fd(dir);
+                if r < 0 && r != EEXIST {
+                    return errno_failure(r);
+                }
+                parent = joined(parent.as_slice(), name.as_slice());
+                name = Vec::new();
+                // A name that was already there must be a directory (a file there is an error)
+                if r == EEXIST {
+                    let check = open_below(root_fd, parent.as_slice(), PARENT);
+                    if check < 0 {
+                        return errno_failure(check);
+                    }
+                    close_fd(check);
+                }
+            }
+        } else {
+            name.push(rel[i]);
+        }
+        i += 1;
+    }
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"Successfully created directory ");
+    push_lossy(&mut text, path.as_slice());
+    success(text)
+}
+
+#[unconfined]
+#[partial]
+fn tool_list(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "getdents64" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = match string_argument(doc, line, arguments, b"path") {
+        Some(p) => p,
+        None => return failure(b"path is required"),
+    };
+    let rel = match below_root(root, path.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    let fd = open_below(root_fd, rel.as_slice(), LIST);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return errno_failure(fd);
+    }
+    let listed = list_fd(fd as u32);
+    close_fd(fd);
+    let (names, kinds) = match listed {
+        Ok(e) => e,
+        Err(e) => return errno_failure(e),
+    };
+    let mut text = Vec::new();
+    let mut k: usize = 0;
+    while k < names.len() && k < kinds.len() {
+        if k > 0 {
+            text.push(b'\n');
+        }
+        if kinds[k] == DT_DIR {
+            push_bytes(&mut text, b"[DIR] ");
+        } else {
+            push_bytes(&mut text, b"[FILE] ");
+        }
+        push_lossy(&mut text, names[k].as_slice());
+        k += 1;
+    }
+    success(text)
+}
+
+#[unconfined]
+#[partial]
+fn tool_move(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "renameat2" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let source = match string_argument(doc, line, arguments, b"source") {
+        Some(p) => p,
+        None => return failure(b"source is required"),
+    };
+    let destination = match string_argument(doc, line, arguments, b"destination") {
+        Some(p) => p,
+        None => return failure(b"destination is required"),
+    };
+    let from_rel = match below_root(root, source.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    let to_rel = match below_root(root, destination.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    let (from_dir, from_name) = match split_last(from_rel.as_slice()) {
+        Some(s) => s,
+        None => return failure(b"the source must name an entry, not the workspace"),
+    };
+    let (to_dir, to_name) = match split_last(to_rel.as_slice()) {
+        Some(s) => s,
+        None => return failure(b"the destination must name an entry, not the workspace"),
+    };
+    let a = open_below(root_fd, from_dir.as_slice(), PARENT);
+    if a < 0 || a > 0x7fff_ffff {
+        return errno_failure(a);
+    }
+    let b = open_below(root_fd, to_dir.as_slice(), PARENT);
+    if b < 0 || b > 0x7fff_ffff {
+        close_fd(a);
+        return errno_failure(b);
+    }
+    let old = c_path(from_name.as_slice());
+    let new = c_path(to_name.as_slice());
+    let r = if is_c_string(old.as_slice()) && is_c_string(new.as_slice()) {
+        linux::renameat2(a as u32, old.as_slice(), b as u32, new.as_slice(), RENAME_NOREPLACE)
+    } else {
+        -2
+    };
+    close_fd(a);
+    close_fd(b);
+    if r < 0 {
+        return errno_failure(r);
+    }
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"Successfully moved ");
+    push_lossy(&mut text, source.as_slice());
+    push_bytes(&mut text, b" to ");
+    push_lossy(&mut text, destination.as_slice());
+    success(text)
+}
+
+/// A little-endian number of `size` bytes at `at` in a statx record.
+fn field(record: &[u8; 256], at: usize, size: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k = size;
+    while k > 0 {
+        k -= 1;
+        if at < 256 && k < 256 - at {
+            value = value.wrapping_mul(256).wrapping_add(record[at + k] as u64);
+        }
+    }
+    value
+}
+
+/// Writes seconds since 1970 as a UTC time, `YYYY-MM-DDTHH:MM:SSZ` (the civil-from-days method).
+fn push_time(out: &mut Vec<u8>, seconds: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let days = seconds / 86400;
+    let rest = seconds % 86400;
+    // Days since 1970-01-01 to a year, month and day, counting from 0000-03-01
+    let z = days + 719468;
+    let era = z / 146097;
+    let day_of_era = z % 146097;
+    let year_of_era = (day_of_era.saturating_sub(day_of_era / 1460) + day_of_era / 36524).saturating_sub(day_of_era / 146096) / 365;
+    let day_of_year = day_of_era.saturating_sub(365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year.saturating_sub((153 * shifted_month + 2) / 5) + 1;
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 };
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+    push_padded(out, year, 4);
+    out.push(b'-');
+    push_padded(out, month, 2);
+    out.push(b'-');
+    push_padded(out, day, 2);
+    out.push(b'T');
+    push_padded(out, rest / 3600, 2);
+    out.push(b':');
+    push_padded(out, rest / 60 % 60, 2);
+    out.push(b':');
+    push_padded(out, rest % 60, 2);
+    out.push(b'Z');
+}
+
+/// `true` or `false`.
+fn push_flag(out: &mut Vec<u8>, value: bool)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if value {
+        push_bytes(out, b"true");
+    } else {
+        push_bytes(out, b"false");
+    }
+}
+
+/// `n` in decimal, with zeros in front to `width` digits.
+fn push_padded(out: &mut Vec<u8>, n: u64, width: usize)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut digits: Vec<u8> = Vec::new();
+    push_decimal(&mut digits, n);
+    let mut k = digits.len();
+    while k < width {
+        out.push(b'0');
+        k += 1;
+    }
+    push_bytes(out, digits.as_slice());
+}
+
+#[unconfined]
+#[partial]
+fn tool_info(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "statx" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = match string_argument(doc, line, arguments, b"path") {
+        Some(p) => p,
+        None => return failure(b"path is required"),
+    };
+    let rel = match below_root(root, path.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    let fd = open_below(root_fd, rel.as_slice(), LOOK);
+    if fd < 0 || fd > 0x7fff_ffff {
+        return errno_failure(fd);
+    }
+    let looked = stat_fd(fd as u32);
+    close_fd(fd);
+    let record = match looked {
+        Ok(r) => r,
+        Err(e) => return errno_failure(e),
+    };
+    // statx: mode at 28 (2 bytes), size at 40, and the seconds of atime, btime, ctime and mtime at 64, 80, 96, 112
+    let mode = field(&record, 28, 2);
+    let kind = mode / 4096;
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"size: ");
+    push_decimal(&mut text, field(&record, 40, 8));
+    push_bytes(&mut text, b"\ncreated: ");
+    push_time(&mut text, field(&record, 80, 8));
+    push_bytes(&mut text, b"\nmodified: ");
+    push_time(&mut text, field(&record, 112, 8));
+    push_bytes(&mut text, b"\naccessed: ");
+    push_time(&mut text, field(&record, 64, 8));
+    push_bytes(&mut text, b"\nisDirectory: ");
+    push_flag(&mut text, kind == 4);
+    push_bytes(&mut text, b"\nisFile: ");
+    push_flag(&mut text, kind == 8);
+    push_bytes(&mut text, b"\npermissions: ");
+    push_padded(&mut text, (mode / 64 % 8) * 100 + (mode / 8 % 8) * 10 + mode % 8, 3);
+    success(text)
+}
+
+/// Whether `path` matches `pattern`: `*` is any run of bytes within a name, `?` one byte within a name, `**/` any
+/// run of whole directories (none included), `**` elsewhere any run at all, and other bytes stand for themselves.
+/// Row `i` of the table says which tails of the path the pattern from `i` matches, filled from the ends. A row
+/// reads at most the three rows after it, so only those three are kept.
+fn glob_matches(pattern: &[u8], path: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if pattern.len() > MAX_PATTERN || path.len() > 65536 {
+        return false;
+    }
+    let m = pattern.len();
+    let n = path.len();
+    let width = n + 1;
+    // Rows i + 1, i + 2 and i + 3; a row past the pattern's end is all false, except that the empty pattern
+    // (row m) matches the empty tail
+    let mut next1 = false_row(width);
+    let mut next2 = false_row(width);
+    let mut next3 = false_row(width);
+    next1[n] = true;
+    let mut i = m;
+    while i > 0 {
+        i -= 1;
+        let mut row = false_row(width);
+        let mut j = n + 1;
+        while j > 0 {
+            j -= 1;
+            let c = pattern[i];
+            let doubled = c == b'*' && i + 1 < m && pattern[i + 1] == b'*';
+            let here = if doubled && i + 2 < m && pattern[i + 2] == b'/' {
+                // `**/`: skip it, or eat one byte and stay (it must end on a slash it eats)
+                let skip = next3[j];
+                let eat = j < n && (if path[j] == b'/' { next3[j + 1] || row[j + 1] } else { row[j + 1] });
+                skip || eat
+            } else if doubled {
+                next2[j] || (j < n && row[j + 1])
+            } else if c == b'*' {
+                next1[j] || (j < n && path[j] != b'/' && row[j + 1])
+            } else if c == b'?' {
+                j < n && path[j] != b'/' && next1[j + 1]
+            } else {
+                j < n && path[j] == c && next1[j + 1]
+            };
+            row[j] = here;
+        }
+        next3 = next2;
+        next2 = next1;
+        next1 = row;
+    }
+    next1[0]
+}
+
+/// `width` false values.
+fn false_row(width: usize) -> Vec<bool>
+    ensures { length result ≡ width }
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut row = Vec::new();
+    let mut k: usize = 0;
+    while k < width {
+        k += 1;
+        row.push(false);
+    }
+    row
+}
+
+#[unconfined]
+#[partial]
+fn tool_search(root_fd: u32, root: &[u8], doc: &Doc, line: &[u8], arguments: usize) -> Outcome
+    spec { λ run. limited_to (λ _ _ _ _ _ _. call_named "openat2" ∪ call_named "getdents64" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let path = match string_argument(doc, line, arguments, b"path") {
+        Some(p) => p,
+        None => return failure(b"path is required"),
+    };
+    let pattern = match string_argument(doc, line, arguments, b"pattern") {
+        Some(p) => p,
+        None => return failure(b"pattern is required"),
+    };
+    if pattern.len() > MAX_PATTERN {
+        return failure(b"the pattern is too long");
+    }
+    let start = match below_root(root, path.as_slice()) {
+        Some(r) => r,
+        None => return outside(),
+    };
+    // Directories still to read: each one's path below the root and below the search's own directory, and depth
+    let mut pending: Vec<(Vec<u8>, Vec<u8>, usize)> = Vec::new();
+    pending.push((start, Vec::new(), 0));
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    let mut seen: usize = 0;
+    while let Some((dir, below, depth)) = pending.pop() {
+        let fd = open_below(root_fd, dir.as_slice(), LIST);
+        if fd < 0 || fd > 0x7fff_ffff {
+            if depth == 0 {
+                return errno_failure(fd);
+            }
+            continue;
+        }
+        let listed = list_fd(fd as u32);
+        close_fd(fd);
+        let (names, kinds) = match listed {
+            Ok(e) => e,
+            Err(e) => {
+                if depth == 0 {
+                    return errno_failure(e);
+                }
+                continue;
+            }
+        };
+        let mut k: usize = 0;
+        while k < names.len() && k < kinds.len() {
+            let name = names[k].as_slice();
+            let kind = kinds[k];
+            k += 1;
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return errno_failure(E2BIG);
+            }
+            let under = joined(below.as_slice(), name);
+            let full = joined(dir.as_slice(), name);
+            if glob_matches(pattern.as_slice(), under.as_slice()) {
+                let mut shown = Vec::new();
+                push_bytes(&mut shown, root);
+                if root.len() > 1 {
+                    shown.push(b'/');
+                }
+                push_bytes(&mut shown, full.as_slice());
+                found.push(shown);
+            }
+            if kind == DT_DIR && depth < MAX_SEARCH_DEPTH {
+                pending.push((full, under, depth + 1));
+            }
+        }
+    }
+    if found.len() == 0 {
+        let mut none = Vec::new();
+        push_bytes(&mut none, b"No matches found");
+        return success(none);
+    }
+    let mut text = Vec::new();
+    let mut k: usize = 0;
+    while k < found.len() {
+        if k > 0 {
+            text.push(b'\n');
+        }
+        push_lossy(&mut text, found[k].as_slice());
+        k += 1;
+    }
+    success(text)
+}
+
+fn tool_allowed(root: &[u8]) -> Outcome
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut text = Vec::new();
+    push_bytes(&mut text, b"Allowed directories:\n");
+    push_lossy(&mut text, root);
+    success(text)
+}
+
+// ---- JSON-RPC ----
+
+/// Writes the tools, as `tools/list` gives them.
+fn push_tools(out: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    push_bytes(out, b"{\"tools\":[");
+    push_bytes(out, b"{\"name\":\"read_text_file\",\"description\":\"Read a UTF-8 text file in the workspace. head or tail gives only the first or last N lines.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"head\":{\"type\":\"number\"},\"tail\":{\"type\":\"number\"}},\"required\":[\"path\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"read_file\",\"description\":\"The old name of read_text_file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"head\":{\"type\":\"number\"},\"tail\":{\"type\":\"number\"}},\"required\":[\"path\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"write_file\",\"description\":\"Create a file in the workspace, or replace its content.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"create_directory\",\"description\":\"Create a directory, and any missing parents, in the workspace.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"list_directory\",\"description\":\"List a directory's entries, each marked [FILE] or [DIR].\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"move_file\",\"description\":\"Move or rename a file or directory. The destination must not exist.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"}},\"required\":[\"source\",\"destination\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"get_file_info\",\"description\":\"The size, type, permissions and times of a file or directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"search_files\",\"description\":\"Find files and directories below a directory whose path below it matches a glob pattern: * and ? stay within a name, and ** crosses directories.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"path\",\"pattern\"]}}");
+    out.push(b',');
+    push_bytes(out, b"{\"name\":\"list_allowed_directories\",\"description\":\"The directory this server may use.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}");
+    push_bytes(out, b"]}");
+}
+
+/// `{"jsonrpc":"2.0","id":` and the request's own id (or `null`).
+fn push_head(out: &mut Vec<u8>, doc: &Doc, line: &[u8], id: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    push_bytes(out, b"{\"jsonrpc\":\"2.0\",\"id\":");
+    if id < doc.nodes.len() {
+        push_value(out, line, doc, id, 1);
+    } else {
+        push_bytes(out, b"null");
+    }
+}
+
+fn error_reply(doc: &Doc, line: &[u8], id: usize, code: &[u8], message: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    push_head(&mut out, doc, line, id);
+    push_bytes(&mut out, b",\"error\":{\"code\":");
+    push_bytes(&mut out, code);
+    push_bytes(&mut out, b",\"message\":");
+    push_string(&mut out, message);
+    push_bytes(&mut out, b"}}");
+    out
+}
+
+/// The protocol version to answer `initialize` with: the client's, when it is one this server knows.
+fn push_version(out: &mut Vec<u8>, doc: &Doc, line: &[u8], params: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let asked = member(doc, line, params, b"protocolVersion");
+    if asked < doc.nodes.len() {
+        let n = doc.nodes[asked];
+        if string_is(line, n, b"2024-11-05") || string_is(line, n, b"2025-03-26") || string_is(line, n, b"2025-06-18") {
+            push_value(out, line, doc, asked, 1);
+            return;
+        }
+    }
+    push_bytes(out, b"\"2025-06-18\"");
+}
+
+/// The reply to one request line, or `None` for a notification (a message with no id).
+#[unconfined]
+#[partial]
+fn handle(root_fd: u32, root: &[u8], line: &[u8]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _ _ _. call_named "openat2" ∪ call_named "read" ∪ call_named "write" ∪ call_named "close" ∪ call_named "statx" ∪ call_named "getdents64" ∪ call_named "mkdirat" ∪ call_named "renameat2" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let doc = match parse(line) {
+        Some(d) => d,
+        None => return Some(parse_error_reply()),
+    };
+    if doc.nodes.len() == 0 || doc.nodes[0].kind != NODE_OBJECT {
+        return Some(error_reply(&doc, line, NO_NODE, b"-32600", b"Invalid Request"));
+    }
+    let id = member(&doc, line, 0, b"id");
+    let method = member(&doc, line, 0, b"method");
+    if id >= doc.nodes.len() {
+        return None;
+    }
+    if method >= doc.nodes.len() || doc.nodes[method].kind != NODE_STRING {
+        return Some(error_reply(&doc, line, id, b"-32600", b"Invalid Request"));
+    }
+    let name = doc.nodes[method];
+    let params = member(&doc, line, 0, b"params");
+    let mut out = Vec::new();
+    push_head(&mut out, &doc, line, id);
+    if string_is(line, name, b"initialize") {
+        push_bytes(&mut out, b",\"result\":{\"protocolVersion\":");
+        push_version(&mut out, &doc, line, params);
+        push_bytes(&mut out, b",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rattle-file-server\",\"version\":\"0.1.0\"}}}");
+    } else if string_is(line, name, b"ping") {
+        push_bytes(&mut out, b",\"result\":{}}");
+    } else if string_is(line, name, b"tools/list") {
+        push_bytes(&mut out, b",\"result\":");
+        push_tools(&mut out);
+        out.push(b'}');
+    } else if string_is(line, name, b"tools/call") {
+        let tool = member(&doc, line, params, b"name");
+        let arguments = member(&doc, line, params, b"arguments");
+        if tool >= doc.nodes.len() || doc.nodes[tool].kind != NODE_STRING {
+            return Some(error_reply(&doc, line, id, b"-32602", b"Invalid params: the tool name is missing"));
+        }
+        let t = doc.nodes[tool];
+        let outcome = if string_is(line, t, b"read_text_file") || string_is(line, t, b"read_file") {
+            tool_read(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"write_file") {
+            tool_write(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"create_directory") {
+            tool_mkdir(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"list_directory") {
+            tool_list(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"move_file") {
+            tool_move(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"get_file_info") {
+            tool_info(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"search_files") {
+            tool_search(root_fd, root, &doc, line, arguments)
+        } else if string_is(line, t, b"list_allowed_directories") {
+            tool_allowed(root)
+        } else {
+            return Some(error_reply(&doc, line, id, b"-32602", b"Invalid params: unknown tool"));
+        };
+        push_bytes(&mut out, b",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+        push_string(&mut out, outcome.text.as_slice());
+        push_bytes(&mut out, b"}],\"isError\":");
+        push_flag(&mut out, outcome.error);
+        push_bytes(&mut out, b"}}");
+    } else {
+        return Some(error_reply(&doc, line, id, b"-32601", b"Method not found"));
+    }
+    Some(out)
+}
+
+/// The reply to a line that is not JSON. Its id is unknown, so it is null: the bytes `error_reply` gives for
+/// `NO_NODE`.
+fn parse_error_reply() -> Vec<u8>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":");
+    push_string(&mut out, b"Parse error");
+    push_bytes(&mut out, b"}}");
+    out
+}
+
+// ---- the program ----
+
+/// The workspace root: the program's first argument.
+#[partial]
+fn root_argument() -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    match arguments.next_bytes() {
+        Some(bytes) => {
+            let mut root = Vec::new();
+            push_bytes(&mut root, bytes);
+            Some(root)
+        }
+        None => None,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_named "write" ∪ call_named "openat2" ∪ call_named "close" ∪ call_named "statx" ∪ call_named "getdents64" ∪ call_named "mkdirat" ∪ call_named "renameat2" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let given = match root_argument() {
+        Some(r) => r,
+        None => return 2,
+    };
+    // An absolute path, kept without trailing slashes (the root `/` stays `/`)
+    if given.len() == 0 || given[0] != b'/' || has_zero(given.as_slice()) {
+        return 2;
+    }
+    let stripped = strip_slashes(given.as_slice());
+    let mut root = Vec::new();
+    root.push(b'/');
+    push_bytes(&mut root, stripped.as_slice());
+    let root_path = c_path(root.as_slice());
+    if !is_c_string(root_path.as_slice()) {
+        return 2;
+    }
+    let opened = linux::openat2(AT_FDCWD, root_path.as_slice(), &HOW_ROOT, 24);
+    if opened < 0 || opened > 0x7fff_ffff {
+        return 2;
+    }
+    let root_fd = opened as u32;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = linux::read(INPUT, &mut buffer);
+        if count <= 0 {
+            return 0;
+        }
+        let got = count as usize;
+        if got > buffer.len() {
+            return 1;
+        }
+        let (part, _) = buffer.split_at(got);
+        // The bytes kept from earlier reads were scanned already and hold no newline, so the scan starts after them
+        let scanned = pending.len();
+        push_bytes(&mut pending, part);
+        // Every whole line so far
+        let mut start: usize = 0;
+        let mut i: usize = if scanned <= pending.len() { scanned } else { 0 };
+        while i < pending.len() {
+            if pending[i] == b'\n' {
+                let (_, from) = pending.as_slice().split_at(start);
+                let (line, _) = from.split_at(i - start);
+                let trimmed = if line.len() > 0 && line[line.len() - 1] == b'\r' { line.split_at(line.len() - 1).0 } else { line };
+                if trimmed.len() > 0 {
+                    match handle(root_fd, root.as_slice(), trimmed) {
+                        Some(mut reply) => {
+                            reply.push(b'\n');
+                            if write_fd(OUTPUT, reply.as_slice()) < 0 {
+                                return 1;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if start > 0 {
+            let (_, rest) = pending.as_slice().split_at(start);
+            let mut kept = Vec::new();
+            push_bytes(&mut kept, rest);
+            pending = kept;
+        }
+        if pending.len() > MAX_FILE * 2 {
+            return 1;
+        }
+    }
+}

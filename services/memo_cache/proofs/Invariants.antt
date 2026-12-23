@@ -1,0 +1,72 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.memo_cache.crate.given use
+    canonical-given, canonical-size-type, equal-given, less-given, member_keys-given, next_key-given,
+    push_number-given, push_span-given, serve-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- Each nested container is one level deeper, and nothing past `MAX_DEPTH` (64) is written.
+abbrev pub canonical-size {𝓁} : canonical-size-type {𝓁}
+canonical-size _ _ _ _ depth = 65 - depth
+
+-- Array values and object members are followed only forward; one member is written per turn.
+abbrev pub canonical {𝓁} : canonical-given {𝓁, _}
+canonical = record {
+  loop-child = λ now. ⊤;
+  loop-child-measure = λ now. length now.nodes - now.child;
+  loop-written = λ now. ⊤;
+  loop-written-measure = λ now. length now.keys - now.written;
+}
+
+abbrev pub member_keys {𝓁} : member_keys-given {𝓁, _}
+member_keys = record {
+  loop-child = λ now. ⊤;
+  loop-child-measure = λ now. length now.nodes - now.child;
+}
+
+abbrev pub next_key {𝓁} : next_key-given {𝓁, _}
+next_key = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.keys - now.i;
+}
+
+abbrev pub less {𝓁} : less-given {𝓁, _}
+less = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub equal {𝓁} : equal-given {𝓁, _}
+equal = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+-- `stop` is inside the text; each turn reads one byte; the zeros loop pops one digit a turn.
+abbrev pub push_number {𝓁} : push_number-given {𝓁, _}
+push_number = record {
+  loop-i = λ now. now.stop ≤ length now.text.now;
+  loop-i-measure = λ now. now.stop - now.i;
+  loop-i-then-text-eq69 = λ now. now.stop ≤ length now.text.now;
+  loop-i-then-text-eq69-measure = λ now. now.stop - now.i;
+  loop-digits = λ now. ⊤;
+  loop-digits-measure = λ now. length now.digits;
+  loop-d = λ now. ⊤;
+}
+
+abbrev pub push_span {𝓁} : push_span-given {𝓁, _}
+push_span = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.text - now.i;
+}
+
+abbrev pub serve {𝓁} : serve-given {𝓁, _}
+serve = record {
+  loop-stream = λ now. length now.buffer ≡ 65536;
+  loop-b = λ now. length now.buffer ≡ 65536;
+}

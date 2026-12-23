@@ -1,0 +1,80 @@
+-- What the checkpoint store claims of its system calls. Its sessions, in order: 1 the input, 2 the file
+-- `state.tmp`, 3 the rename to `state`, 4 the directory. Shaped after Rattle's `save` and `replace/durable`.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.std.specs.System.Files use Kept
+from Rattle.std.specs.System.Fs.Clauses use Ghost, IsClose, IsCreate, IsOpenWith, IsRead, IsStart, IsWrite
+from Rattle.std.specs.System.Fs.Control use IsSync
+from Rattle.std.specs.System.Fs.Paths use IsRename
+from Rattle.std.specs.System.Io use bytes_read
+from Rattle.std.specs.Lemmas.Fs use Means
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Known use Session
+from RattleDescriptions.Io.Sessions use Log, history, no_calls, then_call
+from RattleIntegers.Integer use pos
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- "state.tmp", "state" and ".", each with its final 0
+abbrev pub draft : List ℕ
+draft = [ 115, 116, 97, 116, 101, 46, 116, 109, 112, 0 ]
+
+abbrev pub target : List ℕ
+target = [ 115, 116, 97, 116, 101, 0 ]
+
+abbrev pub here : List ℕ
+here = [ 46, 0 ]
+
+-- The file's calls end with a sync that succeeded and then a close: no write comes after the sync.
+pub record IsSynced (calls : List Exchange) : Type 0 where
+  pub before : List Exchange
+  pub sync : Exchange
+  pub close : Exchange
+  pub are_all : before ++ [ sync, close ] ≡ calls
+  pub synced : (descriptor code : ℕ) × IsSync descriptor sync × (sync.result ≡ pos code)
+  pub closed : (descriptor : ℕ) × IsClose descriptor close
+
+-- The rename's session is one call, and it succeeded (Rattle reads any answer that isn't negative as success).
+pub record IsRenamed (calls : List Exchange) : Type 0 where
+  pub rename : Exchange
+  pub is_all : [ rename ] ≡ calls
+  pub renamed : (code : ℕ) × IsRename draft target rename × (rename.result ≡ pos code)
+
+-- The directory's calls are an open, a sync that succeeded, and a close.
+pub record IsDirectorySynced (calls : List Exchange) : Type 0 where
+  pub opening : Exchange
+  pub sync : Exchange
+  pub close : Exchange
+  pub are_all : [ opening, sync, close ] ≡ calls
+  pub synced : (descriptor code : ℕ) × IsSync descriptor sync × (sync.result ≡ pos code)
+  pub closed : (descriptor : ℕ) × IsClose descriptor close
+
+pub data IsNext (earlier : Log) (call : Exchange) : (session : ℕ) → Type 0 where
+  starts : IsStart call → IsNext earlier call 1
+  reads : (size : ℕ) → IsRead 0 size call → IsNext earlier call 1
+  -- To write, creating or emptying it
+  creates : IsCreate draft call → IsNext earlier call 2
+  writes : (descriptor : ℕ) (before later : List Exchange) (read : Exchange)
+      → (before ++ [ read ]) ++ later ≡ history 1 earlier
+      → IsWrite descriptor (bytes_read read) call
+      → IsNext earlier call 2
+  syncs : (descriptor : ℕ) → IsSync descriptor call → IsNext earlier call 2
+  renames : IsRename draft target call → IsSynced (history 2 earlier) → IsNext earlier call 3
+  -- Read only, and only after the rename succeeded
+  opens_directory : IsOpenWith 0x80100 0 here call → IsRenamed (history 3 earlier) → IsNext earlier call 4
+  syncs_directory : (descriptor : ℕ) → IsSync descriptor call → IsNext earlier call 4
+  closes : (session descriptor : ℕ) → IsClose descriptor call → IsNext earlier call session
+
+abbrev pub Storing : Log → Type 0
+Storing no_calls = Unit {0}
+Storing (then_call earlier session call) = Storing earlier × IsNext earlier call session
+
+-- What a return of 0 says: the file was synced and closed, renamed, and the directory synced.
+abbrev pub Durable : Log → Type 0
+Durable log = IsSynced (history 2 log) × IsRenamed (history 3 log) × IsDirectorySynced (history 4 log)
+
+abbrev pub IsClaim {κ} : Ghost {κ} → Type κ
+IsClaim ghost = Means ghost Storing
+
+abbrev pub AreEnds : (from to : Session) → Type 0
+AreEnds from to = (from.id ≡ 1) × (to.id ≡ 2) × (to.run ≡ from.run)

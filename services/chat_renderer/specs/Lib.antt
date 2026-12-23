@@ -1,0 +1,4 @@
+-- The chat renderer states its promises in its code: a total renderer and request handler, and the limit on
+-- `main`'s system calls. Nothing more is needed here.
+
+from Prim.Native.Nat use ℕ

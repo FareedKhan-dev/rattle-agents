@@ -1,0 +1,4 @@
+handshake: protocol 2025-06-18, 9 tools
+escapes: 26 of 26 held
+operations: 3000 of 3000 agree with the disk
+rename race: 2000 reads, 0 returned the secret

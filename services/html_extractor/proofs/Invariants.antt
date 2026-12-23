@@ -1,0 +1,134 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.html_extractor.crate.given use
+    add_cp-given, answer_ready-given, at-given, boiler_words-given, close-given, code-given, extract_with-given,
+    find-given, find_close-given, main-given, push_range-given, push_u64-given, read_page-given, read_tag-given,
+    read_u64-given, reference-given, value_end-given, words-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- Every scan moves forward through the page, one byte or one recognised piece at a time.
+abbrev pub at {𝓁} : at-given {𝓁, _}
+at = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.pat - now.j;
+}
+
+abbrev pub find {𝓁} : find-given {𝓁, _}
+find = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub code {𝓁} : code-given {𝓁, _}
+code = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 8 - now.k;
+}
+
+abbrev pub boiler_words {𝓁} : boiler_words-given {𝓁, _}
+boiler_words = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub value_end {𝓁} : value_end-given {𝓁, _}
+value_end = record {
+  loop-e = λ now. ⊤;
+  loop-e-measure = λ now. length now.s - now.e;
+}
+
+-- The name, then the attributes: each turn moves past at least one byte.
+abbrev pub read_tag {𝓁} : read_tag-given {𝓁, _}
+read_tag = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.s - now.j;
+  loop-j-2 = λ now. ⊤;
+  loop-j-2-measure = λ now. length now.s - now.j;
+}
+
+abbrev pub add_cp {𝓁} : add_cp-given {𝓁, _}
+add_cp = record {
+  loop-q = λ now. ⊤;
+  loop-q-measure = λ now. 4 - now.q;
+}
+
+abbrev pub reference {𝓁} : reference-given {𝓁, _}
+reference = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.s - now.k;
+}
+
+-- Back down the open elements, then forward over the ones being closed.
+abbrev pub close {𝓁} : close-given {𝓁, _}
+close = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.k;
+  loop-q = λ now. ⊤;
+  loop-q-measure = λ now. 512 - now.q;
+}
+
+-- At most 8 letters go into the array, and come out in the reverse order.
+abbrev pub find_close {𝓁} : find_close-given {𝓁, _}
+find_close = record {
+  loop-c = λ now. now.n ≤ 8;
+  loop-c-measure = λ now. 8 - now.n;
+  loop-n = λ now. now.n ≤ 8;
+  loop-n-measure = λ now. now.n;
+}
+
+-- Each step of the page reader moves past at least one byte.
+abbrev pub read_page {𝓁} : read_page-given {𝓁, _}
+read_page = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub words {𝓁} : words-given {𝓁, _}
+words = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub push_range {𝓁} : push_range-given {𝓁, _}
+push_range = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub extract_with {𝓁} : extract_with-given {𝓁, _}
+extract_with = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.n - now.k;
+  loop-m = λ now. ⊤;
+  loop-m-measure = λ now. now.n - now.m;
+}
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+abbrev pub read_u64 {𝓁} : read_u64-given {𝓁, _}
+read_u64 = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+-- Each answered request moves past its 8-byte length and its body.
+abbrev pub answer_ready {𝓁} : answer_ready-given {𝓁, _}
+answer_ready = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.pending - now.at;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-buffer = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}

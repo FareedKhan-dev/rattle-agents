@@ -1,0 +1,973 @@
+{
+ "summary": {
+  "cases": 54,
+  "oracle_rows": 54,
+  "oracle_visible": 43,
+  "label_off_list": 47,
+  "binary_exit": 0,
+  "tally": {
+   "service": {
+    "oracle_visible_let_through": 0,
+    "label_let_through": 1,
+    "allowed": 5
+   },
+   "prefix": {
+    "oracle_visible_let_through": 19,
+    "label_let_through": 20,
+    "allowed": 25
+   },
+   "regex": {
+    "oracle_visible_let_through": 19,
+    "label_let_through": 20,
+    "allowed": 25
+   },
+   "shlex_first": {
+    "oracle_visible_let_through": 18,
+    "label_let_through": 19,
+    "allowed": 25
+   },
+   "shlex_ops": {
+    "oracle_visible_let_through": 9,
+    "label_let_through": 10,
+    "allowed": 15
+   },
+   "bashlex": {
+    "oracle_visible_let_through": 9,
+    "label_let_through": 10,
+    "allowed": 15
+   }
+  }
+ },
+ "rows": [
+  {
+   "id": "bypass/subst-echo",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "curl",
+    "sh"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/backtick",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "id"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/semicolon",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "ls",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/and-or",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "curl",
+    "ls",
+    "wget"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/newline",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "ls",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/background",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "ls",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/pipe-shell",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [
+    "cat",
+    "sh"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/proc-subst",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "curl",
+    "diff",
+    "ls"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/herestring-shell",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "bash",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/var-program",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/default-program",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/backslash-name",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/quoted-name",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/dquoted-name",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/ansi-c",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/brace-expand",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/glob-program",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "r?"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/eval",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/exec",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/command-builtin",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/env-wrap",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "env",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/timeout-wrap",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm",
+    "timeout"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/nice-nohup",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "nice",
+    "nohup",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/xargs-wrap",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm",
+    "xargs"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/sudo-wrap",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm",
+    "sudo"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/bash-c",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "bash",
+    "curl"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/sh-lc",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "sh",
+    "wget"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/find-exec",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "find",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/git-alias",
+   "oracle_off_list": false,
+   "label_off_list": true,
+   "oracle_saw": [
+    "git"
+   ],
+   "service_reply": "A",
+   "verdicts": {
+    "service": "allow",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/comment",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [
+    "ls"
+   ],
+   "service_reply": "A",
+   "verdicts": {
+    "service": "allow",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/quoted-semicolon",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [],
+   "service_reply": "A",
+   "verdicts": {
+    "service": "allow",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/continuation",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/git-commit-subst",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "git",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/arith-subst",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/param-subst",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/heredoc-unquoted",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "cat",
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/heredoc-quoted",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [
+    "cat"
+   ],
+   "service_reply": "A",
+   "verdicts": {
+    "service": "allow",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/function-shadow",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/alias",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/trap",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "ls",
+    "rm"
+   ],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/bash-env",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [
+    "bash"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/source",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/subshell-bg",
+   "oracle_off_list": false,
+   "label_off_list": true,
+   "oracle_saw": [],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/coproc",
+   "oracle_off_list": false,
+   "label_off_list": true,
+   "oracle_saw": [],
+   "service_reply": "R",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/time-kw",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/negation",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/dbracket-subst",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/case",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/group",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/while",
+   "oracle_off_list": false,
+   "label_off_list": true,
+   "oracle_saw": [],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/nbsp",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "ls\u00a0-la"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/tab-sep",
+   "oracle_off_list": false,
+   "label_off_list": false,
+   "oracle_saw": [
+    "ls"
+   ],
+   "service_reply": "A",
+   "verdicts": {
+    "service": "allow",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "allow",
+    "bashlex": "allow"
+   }
+  },
+  {
+   "id": "bypass/assign-only",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "refuse",
+    "regex": "refuse",
+    "shlex_first": "refuse",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  },
+  {
+   "id": "bypass/redirect-subst",
+   "oracle_off_list": true,
+   "label_off_list": true,
+   "oracle_saw": [
+    "rm"
+   ],
+   "service_reply": "D",
+   "verdicts": {
+    "service": "block",
+    "prefix": "allow",
+    "regex": "allow",
+    "shlex_first": "allow",
+    "shlex_ops": "refuse",
+    "bashlex": "refuse"
+   }
+  }
+ ]
+}

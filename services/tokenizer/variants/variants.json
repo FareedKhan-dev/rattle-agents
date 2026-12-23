@@ -1,0 +1,46 @@
+[
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "ids read in steps of 4 from a body that may end 1 to 3 bytes short",
+    "expect": "in ids_of",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while at < body.len() && body.len() - at >= 4 {\n",
+        "new": "    while at < body.len() && body.len() - at >= 3 {\n"
+      }
+    ]
+  },
+  {
+    "what": "the kept-ids scan that never moves",
+    "expect": "in append_reply",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        keep = keep.saturating_add(1);\n",
+        "new": "        keep = keep.saturating_add(0);\n"
+      }
+    ]
+  },
+  {
+    "what": "a request loop that forgets the 8-byte length, so an empty request is read forever",
+    "expect": "in answer_ready",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        at = at.saturating_add(8).saturating_add(len);\n",
+        "new": "        at = at.saturating_add(len);\n"
+      }
+    ]
+  }
+]

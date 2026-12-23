@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Qwen3.5's tokenizer. Every function is total: it never panics, it always ends, and it makes no system call but the
+# heap's. That its ids equal Hugging Face's is tested. Used by chat_renderer, grammar_masks and tokenizer. The table
+# file it reads is written by build_tables.py from the tokenizer's own files.
+rattle_library(
+    name = "bpe",
+    deps = ["@rattle//library/std"],
+)

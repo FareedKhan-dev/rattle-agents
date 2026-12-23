@@ -1,0 +1,44 @@
+[
+  {
+    "what": "renaming the draft before its fsync and close",
+    "expect": "rename-requires",
+    "edits": [{"file": "src/main.rt",
+               "old": "    Logged::sync_all(&mut to)?;\n    let _closed = to.close()?;\n    File::rename(\"state.tmp\", \"state\")?;\n",
+               "new": "    File::rename(\"state.tmp\", \"state\")?;\n    Logged::sync_all(&mut to)?;\n    let _closed = to.close()?;\n"}]
+  },
+  {
+    "what": "syncing the directory before the rename",
+    "expect": "open-directory-requires",
+    "edits": [{"file": "src/main.rt",
+               "old": "    File::rename(\"state.tmp\", \"state\")?;\n    let mut options = OpenOptions::new();\n    options.read(true);\n    let mut directory = options.open(\".\")?;\n    Logged::sync_all(&mut directory)?;\n    let _closed = directory.close()?;\n",
+               "new": "    let mut options = OpenOptions::new();\n    options.read(true);\n    let mut directory = options.open(\".\")?;\n    Logged::sync_all(&mut directory)?;\n    let _closed = directory.close()?;\n    File::rename(\"state.tmp\", \"state\")?;\n"}]
+  },
+  {
+    "what": "an extra system call: creating a second file",
+    "expect": "create-_extra-requires",
+    "edits": [{"file": "src/main.rt",
+               "old": "    let mut to = File::create(\"state.tmp\")?;\n",
+               "new": "    let mut to = File::create(\"state.tmp\")?;\n    let _extra = File::create(\"leak.txt\")?;\n"}]
+  },
+  {
+    "what": "creating the draft under another name",
+    "expect": "create-to-requires",
+    "edits": [{"file": "src/main.rt", "old": "File::create(\"state.tmp\")", "new": "File::create(\"state.new\")"}]
+  },
+  {
+    "what": "renaming the draft to another name",
+    "expect": "rename-requires",
+    "edits": [{"file": "src/main.rt", "old": "File::rename(\"state.tmp\", \"state\")",
+               "new": "File::rename(\"state.tmp\", \"state.old\")"}]
+  },
+  {
+    "what": "opening the directory for writing",
+    "expect": "open-directory-requires",
+    "edits": [{"file": "src/main.rt", "old": "    options.read(true);\n", "new": "    options.write(true);\n"}]
+  },
+  {
+    "what": "harmless: a smaller copy buffer",
+    "expect": "",
+    "edits": [{"file": "src/main.rt", "old": "let mut buffer = [0; 16384];", "new": "let mut buffer = [0; 4096];"}]
+  }
+]

@@ -1,0 +1,4 @@
+-- The message bus states its promises in its code: `Channel`'s and `Usage`'s invariants and each worker's
+-- limit. Nothing more is needed here.
+
+from Prim.Native.Nat use ℕ

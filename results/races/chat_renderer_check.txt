@@ -1,0 +1,1 @@
+seed 2: {'ordinary': 750, 'ordinary_equal': 750, 'planted': 750, 'planted_text_equal': 750, 'planted_controls_own': 750, 'hf_controls_from_content': 15510, 'chats_where_hf_took_planted_controls': 740, 'refusals': 14}; problems 0

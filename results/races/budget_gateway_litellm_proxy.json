@@ -1,0 +1,18 @@
+{
+ "litellm": "1.114.2",
+ "scope": "proxy",
+ "budget_units": 100,
+ "burst": 40,
+ "answered_by_burst": [
+  40,
+  40,
+  40,
+  0
+ ],
+ "answered": 123,
+ "units_spent": 123.0,
+ "cost_header_seen": 123,
+ "over_budget_units": 23.0,
+ "over_budget_share": 0.23,
+ "first_refusal": "{\"error\":{\"message\":\"Budget has been exceeded! Current cost: 123.0, Max budget: 100.0\",\"type\":\"budget_exceeded\",\"param\":null,\"code\":\"422\"}}"
+}

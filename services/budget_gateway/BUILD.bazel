@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The spending gateway: spent plus reserved never passes a budget's cap, whatever the workers do.
+# The lock pattern follows Rattle's tests/programs/keyed/channel and the guide's `Even` (Apache-2.0).
+# `bazel build //services/budget_gateway` succeeds only when every proof checks.
+rattle_binary(
+    name = "budget_gateway",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

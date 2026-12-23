@@ -1,0 +1,2 @@
+Rattle's build: EQUAL (167,776 bytes), exit 0, 0.067 s
+rustc's build of the same code: EQUAL (167,776 bytes), exit 0, 0.071 s

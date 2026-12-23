@@ -1,0 +1,32 @@
+[
+  {
+    "what": "a matcher that can read past the text",
+    "expect": "in starts_at",
+    "edits": [{"file": "src/main.rt", "old": "    if at > text.len() {\n        return false;\n    }\n    let (_, rest) = text.split_at(at);\n",
+               "new": "    let (_, rest) = text.split_at(at);\n"}]
+  },
+  {
+    "what": "a run with no limit",
+    "expect": "in run_len",
+    "edits": [{"file": "src/main.rt", "old": "    while n < limit && n < room && in_class(text[from + n], class) {\n",
+               "new": "    while n < room && in_class(text[from + n], class) {\n"}]
+  },
+  {
+    "what": "a scan that can stall on a match that ends where it starts",
+    "expect": "in scan",
+    "edits": [{"file": "src/main.rt", "old": "                at = if end > at { end } else { at + 1 };\n",
+               "new": "                at = end;\n"}]
+  },
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [{"file": "src/main.rt", "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+               "new": "        let written = io::write(2, bytes)?;\n"}]
+  },
+  {
+    "what": "harmless: a count that wraps instead of saturating",
+    "expect": "",
+    "edits": [{"file": "src/main.rt", "old": "                count = count.saturating_add(1);\n",
+               "new": "                count = count.wrapping_add(1);\n"}]
+  }
+]

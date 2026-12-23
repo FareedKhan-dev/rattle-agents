@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# A strict JSON reader and writer that takes one byte at a time. Every function is total: it never panics, it always
+# ends, and it makes no system call but the heap's. Used by six services: chat_renderer, dispatcher, file_server,
+# memo_cache, packer and stream_calls.
+rattle_library(
+    name = "json",
+    deps = ["@rattle//library/std"],
+)

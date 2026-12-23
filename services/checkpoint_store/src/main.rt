@@ -1,0 +1,63 @@
+//! The checkpoint store: saves the record on standard input as the file `state`, durably.
+//!
+//! What the verdict claims (an IO claim over the log of system calls, `specs.Kept specs.Storing`):
+//! - each write to `state.tmp` sends bytes that an earlier read of the input gave;
+//! - `state.tmp` is renamed to `state` only after its own calls were a create, its writes, a successful fsync
+//!   and a close;
+//! - the directory is opened, read-only, only after that rename succeeded, and then only synced and closed;
+//! - no other file is created, opened or renamed.
+//!
+//! Tested, not proved: `main` returns 0 (the "saved" reply) only once the directory's fsync has succeeded.
+//! The code does that (it returns `Ok(true)` only past the last `?`), but no claim states it. No simulated power
+//! cut of `oracle/lazyfs` lost a save that had been reported, though it cannot test the last sync.
+//!
+//! What no claim covers: what a disk holds after a power cut, since Rattle's claims describe system calls. That
+//! rests on POSIX and the file system, and is tested with LazyFS. Shaped after Rattle's `tests/programs/save`
+//! and `tests/programs/replace/durable` (Apache-2.0); unlike `durable`, it also syncs the directory.
+
+#![never_panics]
+
+use std::fs::logged::Logged;
+use std::fs::{File, OpenOptions};
+use std::io;
+
+/// Copies standard input into `state.tmp`, syncs and closes it, renames it to `state`, then syncs the directory.
+/// It gives up after an error or a short write. The copy is a loop here, not a call, so that its invariant
+/// carries the file's session to the sync and the rename.
+fn store() -> io::Result<bool>
+    requires io { length io.old ≡ 0 }
+    always io { specs.Kept specs.Storing io.log }
+{
+    let mut from = io::stdin_session();
+    let mut to = File::create("state.tmp")?;
+    let mut buffer = [0; 16384];
+    loop {
+        let count = from.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let written = to.write(buffer.split_at(count).0)?;
+        if written < count {
+            return Ok(false);
+        }
+    }
+    Logged::sync_all(&mut to)?;
+    let _closed = to.close()?;
+    File::rename("state.tmp", "state")?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let mut directory = options.open(".")?;
+    Logged::sync_all(&mut directory)?;
+    let _closed = directory.close()?;
+    Ok(true)
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Kept specs.Storing io.log }
+{
+    match store() {
+        Ok(true) => 0,
+        _ => 1,
+    }
+}

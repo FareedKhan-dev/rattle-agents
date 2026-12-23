@@ -1,0 +1,834 @@
+//! The Qwen3.5 tokenizer as a library: byte-level BPE with Hugging Face's rules, read from a table file
+//! (`build_tables.py` writes it from the tokenizer's own `tokenizer.json`, and every Unicode class in it is probed
+//! from the tokenizer's own regex engine).
+//!
+//! Encoding a text, as Hugging Face's `encode` does it:
+//! 1. added tokens (`<|im_start|>`, `<think>` and the rest) are split out of the raw text first, leftmost and
+//!    longest (only when `with_added`; the chat renderer encodes message content without them, so content can never
+//!    become a control token);
+//! 2. each piece between them is normalized to NFC;
+//! 3. it is split by the pre-tokenizer's regex, matched here by hand over the probed classes;
+//! 4. each split's UTF-8 bytes are merged by rank, lowest first, then leftmost, as `tokenizers`' `Word::merge_all`
+//!    does.
+//!
+//! What the verdict claims: every function is total (it ends, and never panics) and makes only the heap's
+//! calls. That the ids equal Hugging Face's is tested (`bench/tokenizer/tok_bench.py`).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::collections::{BinaryHeap, HashMap};
+
+/// No position: the end of a linked list.
+const NONE: usize = usize::MAX;
+
+// The split regex's classes, as the table file gives them (low 3 bits), and the NFC flag.
+const OTHER: u8 = 0;
+const LETTER: u8 = 1;
+const NUMBER: u8 = 2;
+const SPACE: u8 = 3;
+const CR: u8 = 4;
+const LF: u8 = 5;
+const NFC_FLAG: u8 = 8;
+
+/// Hangul syllables compose and decompose by rule.
+const S_BASE: u32 = 0xAC00;
+const L_BASE: u32 = 0x1100;
+const V_BASE: u32 = 0x1161;
+const T_BASE: u32 = 0x11A7;
+const L_COUNT: u32 = 19;
+const V_COUNT: u32 = 21;
+const T_COUNT: u32 = 28;
+const N_COUNT: u32 = 588;
+const S_COUNT: u32 = 11172;
+
+/// Everything the tokenizer reads from the table file. The file's bytes are kept whole; the tokens, the classes
+/// and the added tokens are read from them in place.
+pub struct Tables {
+    data: Vec<u8>,
+    /// How many ids the vocabulary has (added tokens come after them)
+    pub n_vocab: usize,
+    byte_id: Vec<u32>,
+    /// `left << 32 | right` gives `rank << 32 | result`
+    merges: HashMap<u64, u64>,
+    /// Each added token: its id, and where its bytes are in `data`
+    added_id: Vec<u32>,
+    added_at: Vec<usize>,
+    added_len: Vec<usize>,
+    /// Where each token's bytes are in `data`
+    token_at: Vec<usize>,
+    token_len: Vec<usize>,
+    class_at: usize,
+    /// Code points that stand for a letter of the contractions (`'s`, `'re`, ...) besides that ASCII letter
+    fold_cp: Vec<u32>,
+    fold_letter: Vec<u8>,
+    decomp: HashMap<u32, Vec<u32>>,
+    ccc: HashMap<u32, u8>,
+    comp: HashMap<u64, u32>,
+}
+
+impl Drop for Tables {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+// ---- reading the table file ----
+
+/// The little-endian 32-bit number at `at`, or `None` past the end.
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if at >= bytes.len() || bytes.len() - at < 4 {
+        return None;
+    }
+    let b0 = bytes[at] as u32;
+    let b1 = bytes[at + 1] as u32;
+    let b2 = bytes[at + 2] as u32;
+    let b3 = bytes[at + 3] as u32;
+    Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+/// Reads a table file, or gives `None` when it is not one.
+pub fn load(data: Vec<u8>) -> Option<Tables>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let bytes = data.as_slice();
+    if bytes.len() < 8 || bytes[0] != b'Q' || bytes[1] != b'T' || bytes[2] != b'K' || bytes[3] != b'1' {
+        return None;
+    }
+    let mut at: usize = 4;
+    let n_vocab = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut byte_id: Vec<u32> = Vec::new();
+    let mut b: usize = 0;
+    while b < 256 {
+        let id = u32_at(bytes, at)?;
+        if id as usize >= n_vocab {
+            return None;
+        }
+        byte_id.push(id);
+        at = at.saturating_add(4);
+        b = b.saturating_add(1);
+    }
+    let n_merges = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut merges: HashMap<u64, u64> = HashMap::new();
+    let mut rank: usize = 0;
+    while rank < n_merges {
+        let left = u32_at(bytes, at)?;
+        let right = u32_at(bytes, at.saturating_add(4))?;
+        let result = u32_at(bytes, at.saturating_add(8))?;
+        if result as usize >= n_vocab {
+            return None;
+        }
+        let key = ((left as u64) << 32) | (right as u64);
+        let value = ((rank as u64) << 32) | (result as u64);
+        if !merges.contains_key(&key) {
+            merges.insert(key, value);
+        }
+        at = at.saturating_add(12);
+        rank = rank.saturating_add(1);
+    }
+    let n_added = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut added_id: Vec<u32> = Vec::new();
+    let mut added_at: Vec<usize> = Vec::new();
+    let mut added_len: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    while k < n_added {
+        let id = u32_at(bytes, at)?;
+        let len = u32_at(bytes, at.saturating_add(4))? as usize;
+        at = at.saturating_add(8);
+        if len == 0 || at > bytes.len() || bytes.len() - at < len {
+            return None;
+        }
+        added_id.push(id);
+        added_at.push(at);
+        added_len.push(len);
+        at = at.saturating_add(len);
+        k = k.saturating_add(1);
+    }
+    let mut token_at: Vec<usize> = Vec::new();
+    let mut token_len: Vec<usize> = Vec::new();
+    let mut t: usize = 0;
+    while t < n_vocab {
+        let len = u32_at(bytes, at)? as usize;
+        at = at.saturating_add(4);
+        if at > bytes.len() || bytes.len() - at < len {
+            return None;
+        }
+        token_at.push(at);
+        token_len.push(len);
+        at = at.saturating_add(len);
+        t = t.saturating_add(1);
+    }
+    let class_at = at;
+    if at > bytes.len() || bytes.len() - at < 0x110000 {
+        return None;
+    }
+    at = at.saturating_add(0x110000);
+    let n_folds = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut fold_cp: Vec<u32> = Vec::new();
+    let mut fold_letter: Vec<u8> = Vec::new();
+    let mut f: usize = 0;
+    while f < n_folds {
+        let cp = u32_at(bytes, at)?;
+        let letter = u32_at(bytes, at.saturating_add(4))?;
+        fold_cp.push(cp);
+        fold_letter.push((letter % 256) as u8);
+        at = at.saturating_add(8);
+        f = f.saturating_add(1);
+    }
+    let n_decomp = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut decomp: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut d: usize = 0;
+    while d < n_decomp {
+        let cp = u32_at(bytes, at)?;
+        let n = u32_at(bytes, at.saturating_add(4))? as usize;
+        at = at.saturating_add(8);
+        let mut parts: Vec<u32> = Vec::new();
+        let mut j: usize = 0;
+        while j < n && j < 32 {
+            parts.push(u32_at(bytes, at)?);
+            at = at.saturating_add(4);
+            j = j.saturating_add(1);
+        }
+        if j < n {
+            return None;
+        }
+        decomp.insert(cp, parts);
+        d = d.saturating_add(1);
+    }
+    let n_ccc = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut ccc: HashMap<u32, u8> = HashMap::new();
+    let mut c: usize = 0;
+    while c < n_ccc {
+        let cp = u32_at(bytes, at)?;
+        let class = u32_at(bytes, at.saturating_add(4))?;
+        ccc.insert(cp, (class % 256) as u8);
+        at = at.saturating_add(8);
+        c = c.saturating_add(1);
+    }
+    let n_comp = u32_at(bytes, at)? as usize;
+    at = at.saturating_add(4);
+    let mut comp: HashMap<u64, u32> = HashMap::new();
+    let mut p: usize = 0;
+    while p < n_comp {
+        let first = u32_at(bytes, at)?;
+        let second = u32_at(bytes, at.saturating_add(4))?;
+        let composite = u32_at(bytes, at.saturating_add(8))?;
+        comp.insert(((first as u64) << 32) | (second as u64), composite);
+        at = at.saturating_add(12);
+        p = p.saturating_add(1);
+    }
+    Some(Tables {
+        data,
+        n_vocab,
+        byte_id,
+        merges,
+        added_id,
+        added_at,
+        added_len,
+        token_at,
+        token_len,
+        class_at,
+        fold_cp,
+        fold_letter,
+        decomp,
+        ccc,
+        comp,
+    })
+}
+
+// ---- small lookups ----
+
+/// The regex class of a code point (low 3 bits) and its NFC flag (bit 3).
+fn class_byte(t: &Tables, cp: u32) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let at = t.class_at.saturating_add(cp as usize);
+    if cp >= 0x110000 || at >= t.data.len() {
+        return OTHER;
+    }
+    t.data[at]
+}
+
+fn class_of(t: &Tables, cp: u32) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    class_byte(t, cp) % 8
+}
+
+/// The ASCII letter a code point stands for in a contraction (`'s`, `'re`, ...), lowercase, or 0.
+fn fold(t: &Tables, cp: u32) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if cp >= 0x41 && cp <= 0x5A {
+        return (cp + 32) as u8;
+    }
+    if cp >= 0x61 && cp <= 0x7A {
+        return cp as u8;
+    }
+    let mut k: usize = 0;
+    while k < t.fold_cp.len() && k < t.fold_letter.len() {
+        if t.fold_cp[k] == cp {
+            return t.fold_letter[k];
+        }
+        k = k.saturating_add(1);
+    }
+    0
+}
+
+fn combining(t: &Tables, cp: u32) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match t.ccc.get(&cp) {
+        Some(&c) => c,
+        None => 0,
+    }
+}
+
+// ---- UTF-8 ----
+
+/// The code points of `bytes`, or `None` when they are not UTF-8.
+pub fn decode_utf8(bytes: &[u8]) -> Option<Vec<u32>>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        if b0 < 0x80 {
+            out.push(b0);
+            i = i.saturating_add(1);
+            continue;
+        }
+        let (need, low, init) = if b0 >= 0xC2 && b0 <= 0xDF {
+            (1, 0x80, b0 & 0x1F)
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            (2, 0x800, b0 & 0x0F)
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            (3, 0x10000, b0 & 0x07)
+        } else {
+            return None;
+        };
+        if bytes.len() - i <= need {
+            return None;
+        }
+        let mut cp = init;
+        let mut k: usize = 1;
+        while k <= need {
+            let b = bytes[i + k] as u32;
+            if b < 0x80 || b > 0xBF {
+                return None;
+            }
+            cp = (cp << 6) | (b & 0x3F);
+            k = k.saturating_add(1);
+        }
+        if cp < low || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000) {
+            return None;
+        }
+        out.push(cp);
+        i = i.saturating_add(need + 1);
+    }
+    Some(out)
+}
+
+/// Appends code point `cp` as UTF-8 (a code point the decoder could give).
+fn push_utf8(out: &mut Vec<u8>, cp: u32)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push((0xF0 | ((cp >> 18) & 0x07)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+// ---- NFC ----
+
+/// Whether some code point of `cps` can change under NFC or join a neighbour (else the text is already NFC).
+fn needs_nfc(t: &Tables, cps: &[u32]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &cp in cps {
+        if class_byte(t, cp) & NFC_FLAG != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The canonical composition of a pair, or 0.
+fn compose(t: &Tables, a: u32, b: u32) -> u32
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if a >= L_BASE && a < L_BASE + L_COUNT && b >= V_BASE && b < V_BASE + V_COUNT {
+        return S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT;
+    }
+    if a >= S_BASE && a < S_BASE + S_COUNT && (a - S_BASE) % T_COUNT == 0 && b > T_BASE && b < T_BASE + T_COUNT {
+        return a + (b - T_BASE);
+    }
+    match t.comp.get(&(((a as u64) << 32) | (b as u64))) {
+        Some(&c) => c,
+        None => 0,
+    }
+}
+
+/// `cps` in Normalization Form C: decomposed, marks put in canonical order, then recomposed.
+pub fn nfc(t: &Tables, cps: &[u32]) -> Vec<u32>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut d: Vec<u32> = Vec::new();
+    if !needs_nfc(t, cps) {
+        for &cp in cps {
+            d.push(cp);
+        }
+        return d;
+    }
+    // Full canonical decomposition
+    for &cp in cps {
+        if cp >= S_BASE && cp < S_BASE + S_COUNT {
+            let s = cp - S_BASE;
+            d.push(L_BASE + s / N_COUNT);
+            d.push(V_BASE + (s % N_COUNT) / T_COUNT);
+            if s % T_COUNT != 0 {
+                d.push(T_BASE + s % T_COUNT);
+            }
+        } else {
+            match t.decomp.get(&cp) {
+                Some(parts) => {
+                    for &p in parts.as_slice() {
+                        d.push(p);
+                    }
+                }
+                None => d.push(cp),
+            }
+        }
+    }
+    // Canonical order: each run of marks sorted by combining class, stably (insertion sort). Swaps keep the length.
+    let n = d.len();
+    let mut i: usize = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && j < d.len() {
+            let here = combining(t, d[j]);
+            let before = combining(t, d[j - 1]);
+            if here == 0 || before <= here {
+                break;
+            }
+            let x = d[j];
+            d[j] = d[j - 1];
+            d[j - 1] = x;
+            j -= 1;
+        }
+        i = i.saturating_add(1);
+    }
+    // Composition: each mark or starter joins the last starter unless something between blocks it
+    let mut out: Vec<u32> = Vec::new();
+    let mut starter: usize = NONE;
+    let mut last_class: u8 = 0;
+    let mut between = false;
+    for &ch in d.as_slice() {
+        let class = combining(t, ch);
+        if starter < out.len() {
+            let blocked = between && (last_class == 0 || last_class >= class);
+            if !blocked {
+                let c = compose(t, out[starter], ch);
+                if c != 0 {
+                    out[starter] = c;
+                    continue;
+                }
+            }
+        }
+        if class == 0 {
+            starter = out.len();
+            between = false;
+        } else {
+            between = true;
+        }
+        last_class = class;
+        out.push(ch);
+    }
+    out
+}
+
+// ---- the pre-tokenizer's regex ----
+
+/// Where the split that starts at `i` ends (past `i`), by the regex
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// with its alternatives tried in order. Letters and marks share a class: here they always match alike.
+fn split_end(t: &Tables, cps: &[u32], i: usize) -> usize
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let n = cps.len();
+    if i >= n {
+        return n;
+    }
+    // The contractions
+    if cps[i] == 0x27 && i + 1 < n {
+        let a = fold(t, cps[i + 1]);
+        if a == b's' || a == b't' || a == b'm' || a == b'd' {
+            return i + 2;
+        }
+        if i + 2 < n {
+            let b = fold(t, cps[i + 2]);
+            if (a == b'r' || a == b'v') && b == b'e' {
+                return i + 3;
+            }
+            if a == b'l' && b == b'l' {
+                return i + 3;
+            }
+        }
+    }
+    let c = class_of(t, cps[i]);
+    // A letter run, perhaps after one other or space character
+    if (c == OTHER || c == SPACE) && i + 1 < n && class_of(t, cps[i + 1]) == LETTER {
+        let mut j = i + 1;
+        while j < n && class_of(t, cps[j]) == LETTER {
+            j = j.saturating_add(1);
+        }
+        return j;
+    }
+    if c == LETTER {
+        let mut j = i;
+        while j < n && class_of(t, cps[j]) == LETTER {
+            j = j.saturating_add(1);
+        }
+        return j;
+    }
+    // One digit
+    if c == NUMBER {
+        return i + 1;
+    }
+    // Other characters, perhaps after one space, then any line ends
+    let mut k = i;
+    if cps[i] == 0x20 && i + 1 < n && class_of(t, cps[i + 1]) == OTHER {
+        k = i + 1;
+    }
+    if class_of(t, cps[k]) == OTHER {
+        let mut j = k;
+        while j < n && class_of(t, cps[j]) == OTHER {
+            j = j.saturating_add(1);
+        }
+        while j < n && (class_of(t, cps[j]) == CR || class_of(t, cps[j]) == LF) {
+            j = j.saturating_add(1);
+        }
+        return j;
+    }
+    // Whitespace: to the last line end in the run; else the run, less its last character when more follows
+    let mut m = i;
+    let mut last_line_end: usize = NONE;
+    while m < n {
+        let k2 = class_of(t, cps[m]);
+        if k2 != SPACE && k2 != CR && k2 != LF {
+            break;
+        }
+        if k2 == CR || k2 == LF {
+            last_line_end = m;
+        }
+        m = m.saturating_add(1);
+    }
+    if last_line_end < n {
+        return last_line_end + 1;
+    }
+    if m == n {
+        return m;
+    }
+    if m > i + 1 {
+        return m - 1;
+    }
+    if m > i {
+        return m;
+    }
+    i + 1
+}
+
+// ---- BPE ----
+
+/// The merge of a pair: `rank << 32 | result`, or `None`.
+fn merge_of(t: &Tables, left: u32, right: u32) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match t.merges.get(&(((left as u64) << 32) | (right as u64))) {
+        Some(&v) => Some(v),
+        None => None,
+    }
+}
+
+/// The heap key of a merge at position `pos`: the lowest rank first, then the leftmost, from a max-heap.
+fn heap_key(rank: u64, pos: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    u64::MAX - ((rank << 32) | ((pos as u64) & 0xFFFF_FFFF))
+}
+
+/// Appends the ids of one split's bytes, merged by rank as `tokenizers` merges a word.
+fn bpe(t: &Tables, bytes: &[u8], out: &mut Vec<u32>)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let n = bytes.len();
+    if n == 0 || n > 0xFFFF_FFFF {
+        return;
+    }
+    let mut ids: Vec<u32> = Vec::new();
+    let mut next: Vec<usize> = Vec::new();
+    let mut prev: Vec<usize> = Vec::new();
+    let mut alive: Vec<bool> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        let b = bytes[k] as usize;
+        ids.push(if b < t.byte_id.len() { t.byte_id[b] } else { 0 });
+        next.push(if k + 1 < n { k + 1 } else { NONE });
+        prev.push(if k > 0 { k - 1 } else { NONE });
+        alive.push(true);
+        k = k.saturating_add(1);
+    }
+    let mut heap: BinaryHeap<u64> = BinaryHeap::new();
+    let mut p: usize = 0;
+    while p + 1 < n && p + 1 < ids.len() {
+        if let Some(m) = merge_of(t, ids[p], ids[p + 1]) {
+            heap.push(heap_key(m >> 32, p));
+        }
+        p = p.saturating_add(1);
+    }
+    // Each turn takes the lowest-rank merge left; a stale one (its pair changed since) is skipped
+    let mut turns: usize = 0;
+    while turns < 4 * n + 4 {
+        turns = turns.saturating_add(1);
+        let Some(top) = heap.pop() else {
+            break;
+        };
+        let key = u64::MAX - top;
+        let rank = key >> 32;
+        let pos = (key & 0xFFFF_FFFF) as usize;
+        if pos >= n || pos >= ids.len() || pos >= next.len() || pos >= alive.len() || !alive[pos] {
+            continue;
+        }
+        let right = next[pos];
+        if right >= n || right >= ids.len() || right >= next.len() || right >= alive.len() {
+            continue;
+        }
+        let Some(m) = merge_of(t, ids[pos], ids[right]) else {
+            continue;
+        };
+        if m >> 32 != rank {
+            continue;
+        }
+        ids[pos] = (m & 0xFFFF_FFFF) as u32;
+        alive[right] = false;
+        let after = next[right];
+        next[pos] = after;
+        if after < prev.len() {
+            prev[after] = pos;
+        }
+        let before = if pos < prev.len() { prev[pos] } else { NONE };
+        if before < n && before < ids.len() {
+            if let Some(m2) = merge_of(t, ids[before], ids[pos]) {
+                heap.push(heap_key(m2 >> 32, before));
+            }
+        }
+        if after < n && after < ids.len() {
+            if let Some(m3) = merge_of(t, ids[pos], ids[after]) {
+                heap.push(heap_key(m3 >> 32, pos));
+            }
+        }
+    }
+    let mut q: usize = 0;
+    let mut steps: usize = 0;
+    while q < n && q < ids.len() && q < next.len() && steps < n {
+        out.push(ids[q]);
+        q = next[q];
+        steps = steps.saturating_add(1);
+    }
+}
+
+// ---- encoding and decoding ----
+
+/// Whether the table file's `len` bytes from `at` are the text's bytes from `i`.
+fn data_matches(t: &Tables, at: usize, len: usize, text: &[u8], i: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if i > text.len() || text.len() - i < len || at > t.data.len() || t.data.len() - at < len {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < len {
+        if text[i + j] != t.data[at + j] {
+            return false;
+        }
+        j = j.saturating_add(1);
+    }
+    true
+}
+
+/// Appends the table file's `len` bytes from `at` (fewer when the file ends first).
+fn push_data(t: &Tables, at: usize, len: usize, out: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if at > t.data.len() {
+        return;
+    }
+    let room = t.data.len() - at;
+    let take = if len < room { len } else { room };
+    let mut j: usize = 0;
+    while j < take {
+        out.push(t.data[at + j]);
+        j = j.saturating_add(1);
+    }
+}
+
+/// The added token that starts at `i`, longest first, as (its index, its length), or `None`.
+fn added_at(t: &Tables, text: &[u8], i: usize) -> Option<(usize, usize)>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut best: Option<(usize, usize)> = None;
+    let mut k: usize = 0;
+    while k < t.added_at.len() && k < t.added_len.len() {
+        let len = t.added_len[k];
+        let longer = match best {
+            Some((_, l)) => len > l,
+            None => true,
+        };
+        if len > 0 && longer && data_matches(t, t.added_at[k], len, text, i) {
+            best = Some((k, len));
+        }
+        k = k.saturating_add(1);
+    }
+    best
+}
+
+/// Appends the ids of a text with no added token in it: NFC, the regex's splits, then BPE. False when the text is
+/// not UTF-8.
+fn encode_plain(t: &Tables, text: &[u8], out: &mut Vec<u32>) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let Some(raw) = decode_utf8(text) else {
+        return false;
+    };
+    let cps = nfc(t, raw.as_slice());
+    let mut i: usize = 0;
+    let mut piece: Vec<u8> = Vec::new();
+    while i < cps.len() {
+        let end = split_end(t, cps.as_slice(), i);
+        let stop = if end > i && end <= cps.len() { end } else { i + 1 };
+        piece.clear();
+        let mut j = i;
+        while j < stop && j < cps.len() {
+            push_utf8(&mut piece, cps[j]);
+            j = j.saturating_add(1);
+        }
+        bpe(t, piece.as_slice(), out);
+        i = stop;
+    }
+    true
+}
+
+/// Appends the ids of `text`; with `with_added`, the added tokens in it are split out first, as Hugging Face's
+/// `encode` does. Gives the end of the last added token found and how many of the appended ids come up to it (0
+/// and 0 when none), or `None` when the text is not UTF-8. Every added token starts with `<` and holds no other
+/// `<`, so no text added later can change the ids before that end: re-encoding may start there.
+pub fn encode(t: &Tables, text: &[u8], with_added: bool, out: &mut Vec<u32>) -> Option<(usize, usize)>
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if !with_added {
+        return if encode_plain(t, text, out) { Some((0, 0)) } else { None };
+    }
+    let first = out.len();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    let mut last_end: usize = 0;
+    let mut last_ids: usize = 0;
+    while i < text.len() {
+        // Every added token starts with `<`
+        if text[i] != b'<' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let Some((k, len)) = added_at(t, text, i) else {
+            i = i.saturating_add(1);
+            continue;
+        };
+        if start <= i {
+            let (head, _) = text.split_at(i);
+            let (_, segment) = head.split_at(start);
+            if !encode_plain(t, segment, out) {
+                return None;
+            }
+        }
+        if k < t.added_id.len() {
+            out.push(t.added_id[k]);
+        }
+        i = i.saturating_add(if len > 0 { len } else { 1 });
+        start = i;
+        last_end = i;
+        last_ids = if out.len() >= first { out.len() - first } else { 0 };
+    }
+    if start <= text.len() {
+        let (_, segment) = text.split_at(start);
+        if !encode_plain(t, segment, out) {
+            return None;
+        }
+    }
+    Some((last_end, last_ids))
+}
+
+/// Appends the bytes of `ids` (vocabulary and added tokens). False when an id is neither.
+pub fn decode(t: &Tables, ids: &[u32], out: &mut Vec<u8>) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &id in ids {
+        let i = id as usize;
+        if i < t.n_vocab && i < t.token_at.len() && i < t.token_len.len() {
+            push_data(t, t.token_at[i], t.token_len[i], out);
+        } else {
+            let mut found = false;
+            let mut k: usize = 0;
+            while k < t.added_id.len() && k < t.added_at.len() && k < t.added_len.len() {
+                if t.added_id[k] == id {
+                    push_data(t, t.added_at[k], t.added_len[k], out);
+                    found = true;
+                    break;
+                }
+                k = k.saturating_add(1);
+            }
+            if !found {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The added token that starts at `i` of `text` (longest first), as its id and its length, or `None`.
+pub fn added_token_at(t: &Tables, text: &[u8], i: usize) -> Option<(u32, usize)>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match added_at(t, text, i) {
+        Some((k, len)) if k < t.added_id.len() => Some((t.added_id[k], len)),
+        _ => None,
+    }
+}
+
+/// The id of added token `text`, or `None`.
+pub fn added_id(t: &Tables, text: &[u8]) -> Option<u32>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match added_at(t, text, 0) {
+        Some((k, len)) if len == text.len() && k < t.added_id.len() => Some(t.added_id[k]),
+        _ => None,
+    }
+}

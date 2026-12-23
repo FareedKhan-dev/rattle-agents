@@ -1,0 +1,521 @@
+{
+ "_note": "Every number the README states, each computed from the records in results/ and from the sources.",
+ "promise": {
+  "reserved": 3,
+  "cap": 3,
+  "spent": 0,
+  "charged": 1,
+  "after": 4
+ },
+ "shell": {
+  "commands": 52310,
+  "readable": 51934,
+  "refused_commands": 376,
+  "readable_pct": 99.3,
+  "cases": 54,
+  "bash_shows": 44,
+  "ours": 0,
+  "prefix": 19,
+  "regex": 19,
+  "shlex_first": 18,
+  "shlex_ops": 9,
+  "bashlex": 9,
+  "depth_limit": 32,
+  "us_a_command": 4.577,
+  "commands_timed": 52310,
+  "_scope": "counts over 52,310 distinct commands of recorded agent runs, which are not published"
+ },
+ "fence": {
+  "checks": 26,
+  "ours_held": 26,
+  "current_held": 26,
+  "old_failed": 16,
+  "old_held": 10,
+  "operations": 3000,
+  "raced": 2000,
+  "race_opened": 499,
+  "race_missing": 1085,
+  "race_refused": 416,
+  "race_leaks_ours": 0,
+  "race_leaks_current": 0,
+  "race_leaks_old": 157,
+  "calls_listed": 8
+ },
+ "exact": {
+  "recorded_edits": 14472,
+  "recorded_failed": 557,
+  "recorded_not_found": 462,
+  "recorded_ambiguous": 42,
+  "edits": 20000,
+  "fits_twice_or_more": 5931,
+  "fits_once": 9309,
+  "fits_never": 4760,
+  "first_match_wrong": 5931,
+  "count_wrong": 35,
+  "ours_wrong": 0,
+  "equals_contract": true,
+  "real_files": 154,
+  "real_quotes": 200000,
+  "real_twice_or_more": 44801,
+  "real_count_misled": 14,
+  "_scope": "counts over 14,472 edits of recorded agent runs, which are not published"
+ },
+ "extractor": {
+  "pages": 511,
+  "ours_ms": 0.6375,
+  "traf_ms": 36.4488,
+  "times": 57,
+  "ours_f1": 0.8327,
+  "traf_f1": 0.8643
+ },
+ "scanner": {
+  "rattle_mb_s": 172.5,
+  "rust_mb_s": 162.3,
+  "python_mb_s": 2.4,
+  "times_python": 72,
+  "worst_times_python": 2.3,
+  "documents": 2000,
+  "rules": 14
+ },
+ "early": {
+  "answers": 300,
+  "equal": 300,
+  "lag_ms": 0.125,
+  "lag_worst_ms": 0.245,
+  "two_first_s": 2.6,
+  "two_end_s": 5.28,
+  "two_left_pct": 48,
+  "three_first_s": 2.19,
+  "three_end_s": 6.08,
+  "three_left_pct": 65,
+  "cpu_ms_40k": 116.25,
+  "reparse_cpu_ms_40k": 429.02,
+  "reparse_two_first_s": 2.6,
+  "cpu_share": 0.27,
+  "nesting_limit": 64
+ },
+ "gantt": {
+  "batches": 100,
+  "calls": 574,
+  "batches_with_a_need": 78,
+  "ours_s": 30.38,
+  "one_by_one_s": 52.59,
+  "all_at_once_s": 17.47,
+  "shortest_s": 25.82,
+  "ours_too_early": 0,
+  "all_too_early": 236,
+  "all_batches_too_early": 78,
+  "share": 0.578
+ },
+ "canon": {
+  "respelled": 2000,
+  "ours_found": 2000,
+  "lookalikes": 1500,
+  "ours_wrong": 0,
+  "python_missed_numbers": 500,
+  "python_wrong": 500,
+  "javascript_wrong": 1000,
+  "javascript_wrong_ids": 500,
+  "each_kind": 500,
+  "ours_us": 56.8,
+  "python_us": 15.6,
+  "research_calls": 2281,
+  "research_repeats": 1031,
+  "research_repeat_pct": 45.2
+ },
+ "keys": {
+  "positions": 6367,
+  "tool_sets": 20,
+  "answers": 100,
+  "refused": 0,
+  "ours_us": 96.5,
+  "pipe_us": 30.8,
+  "xgrammar_us": 3.4,
+  "llguidance_us": 26.8,
+  "ours_slowest_us": 407.2,
+  "llguidance_slowest_us": 3128.2,
+  "xgrammar_prepare_ms": 614.57,
+  "xgrammar_prepare_max_ms": 998.3,
+  "llguidance_prepare_ms": 2.13,
+  "same_as_xgrammar": 5862,
+  "slower_than_xgrammar": 28,
+  "vocabulary": 248320
+ },
+ "cutoff": {
+  "sessions": 40,
+  "turns": 40,
+  "ours_pct": 84,
+  "trim_pct": 63,
+  "clear_pct": 51,
+  "messages": 2125,
+  "ours_kept": 2125,
+  "trim_kept": 456,
+  "ours_over_budget": 0,
+  "clear_over_budget": 77,
+  "example": {
+   "turns": [
+    {
+     "turn": 1,
+     "bytes": 1818,
+     "cutoff": 0,
+     "cutoff_moved": false,
+     "starts_with_the_last_prompt": false
+    },
+    {
+     "turn": 2,
+     "bytes": 3406,
+     "cutoff": 0,
+     "cutoff_moved": false,
+     "starts_with_the_last_prompt": true
+    },
+    {
+     "turn": 3,
+     "bytes": 4994,
+     "cutoff": 0,
+     "cutoff_moved": false,
+     "starts_with_the_last_prompt": true
+    },
+    {
+     "turn": 4,
+     "bytes": 3646,
+     "cutoff": 5,
+     "cutoff_moved": true,
+     "starts_with_the_last_prompt": false
+    },
+    {
+     "turn": 5,
+     "bytes": 5234,
+     "cutoff": 5,
+     "cutoff_moved": false,
+     "starts_with_the_last_prompt": true
+    },
+    {
+     "turn": 6,
+     "bytes": 3886,
+     "cutoff": 9,
+     "cutoff_moved": true,
+     "starts_with_the_last_prompt": false
+    }
+   ],
+   "as_worked_out": true
+  }
+ },
+ "forged": {
+  "planted_chats": 750,
+  "their_chats": 740,
+  "their_markers": 15510,
+  "ours_markers": 0,
+  "ordinary_equal": 750,
+  "ours_ms_long": 12.2,
+  "their_ms_long": 127.1,
+  "times_long": 10.5
+ },
+ "tail": {
+  "turns": 50,
+  "mismatches": 0,
+  "transcripts": 20,
+  "ours_ms_50": 1.5,
+  "their_ms_50": 143,
+  "times_50": 93,
+  "ours_ms_all": 65.8,
+  "their_ms_all": 3593.1,
+  "times_1": 2.8
+ },
+ "fair": {
+  "programs": 1500,
+  "seeds": 5,
+  "ours_median_s": 14.9,
+  "fcfs_median_s": 17.9,
+  "median_share": 0.83,
+  "bar": 0.7,
+  "short_p90_ours_s": 22.6,
+  "short_p90_fcfs_s": 32.4,
+  "long_mean_ours_s": 309.9,
+  "long_mean_fcfs_s": 260.6,
+  "mean_ours_s": 69.0,
+  "mean_fcfs_s": 63.1
+ },
+ "affinity": {
+  "requests": 14558,
+  "copies": 4,
+  "ours_pct": 44,
+  "round_robin_pct": 22,
+  "least_loaded_pct": 14,
+  "sticky_pct": 63,
+  "busiest": 1.067,
+  "sticky_stays": 1.0,
+  "ours_stays": 0.8533,
+  "sticky_read_anew": 589.5,
+  "ours_read_anew": 3359.5,
+  "ours_wait_s": 15.786,
+  "round_robin_wait_s": 32.41,
+  "ours_large_pct": 81,
+  "sticky_large_pct": 91,
+  "round_robin_large_pct": 64
+ },
+ "reserve": {
+  "rounds": 10,
+  "agents": 200,
+  "cap": 60000,
+  "ours_over": 0,
+  "check_rounds_over": 10,
+  "check_over_min_pct": 5.5,
+  "check_over_max_pct": 7.1,
+  "check_over_mean_pct": 6.3,
+  "litellm_budget": 100,
+  "litellm_proxy_answered": 123,
+  "litellm_proxy_over": 23.0,
+  "litellm_key_answered": 100,
+  "ours_p99_ms": 5.23,
+  "check_p99_ms": 35.348
+ },
+ "postings": {
+  "notes": 100000,
+  "ours_ms": 0.132,
+  "fts5_ms": 4.156,
+  "bm25s_ms": 2261.334,
+  "bm25s_s": 2.3,
+  "times_fts5": 31,
+  "questions_checked": 20,
+  "different": 0
+ },
+ "fsync": {
+  "cuts": 1000,
+  "ours_consistent": 1000,
+  "nosync_torn": 689,
+  "nosync_consistent": 311,
+  "python_same_steps_consistent": 1000,
+  "one_sync_consistent": 1000,
+  "ours_save_ms": 1.74,
+  "python_save_ms": 11.96,
+  "calls_in_a_save": 10
+ },
+ "cursors": {
+  "messages": 200000,
+  "ours_lost": 0,
+  "redis_received": 2761,
+  "redis_lost": 197239,
+  "pause_s": 5,
+  "ours_per_s": 118299,
+  "redis_per_s": 75396
+ },
+ "totals": {
+  "services": 18,
+  "raced": 18,
+  "builds_exit_0": 18,
+  "code_lines": 12240,
+  "proof_lines": 2213,
+  "proof_per_100": 18,
+  "by_service": [
+   {
+    "service": "shell_checker",
+    "code": 2167,
+    "proof": 464,
+    "per_100": 21
+   },
+   {
+    "service": "file_server",
+    "code": 1357,
+    "proof": 126,
+    "per_100": 9
+   },
+   {
+    "service": "edit_applier",
+    "code": 235,
+    "proof": 74,
+    "per_100": 31
+   },
+   {
+    "service": "html_extractor",
+    "code": 1004,
+    "proof": 150,
+    "per_100": 15
+   },
+   {
+    "service": "tool_guard",
+    "code": 377,
+    "proof": 82,
+    "per_100": 22
+   },
+   {
+    "service": "stream_calls",
+    "code": 550,
+    "proof": 64,
+    "per_100": 12
+   },
+   {
+    "service": "dispatcher",
+    "code": 576,
+    "proof": 86,
+    "per_100": 15
+   },
+   {
+    "service": "memo_cache",
+    "code": 594,
+    "proof": 88,
+    "per_100": 15
+   },
+   {
+    "service": "grammar_masks",
+    "code": 1241,
+    "proof": 154,
+    "per_100": 12
+   },
+   {
+    "service": "packer",
+    "code": 688,
+    "proof": 143,
+    "per_100": 21
+   },
+   {
+    "service": "chat_renderer",
+    "code": 932,
+    "proof": 156,
+    "per_100": 17
+   },
+   {
+    "service": "tokenizer",
+    "code": 433,
+    "proof": 84,
+    "per_100": 19
+   },
+   {
+    "service": "request_queue",
+    "code": 429,
+    "proof": 71,
+    "per_100": 17
+   },
+   {
+    "service": "kv_router",
+    "code": 351,
+    "proof": 60,
+    "per_100": 17
+   },
+   {
+    "service": "budget_gateway",
+    "code": 366,
+    "proof": 45,
+    "per_100": 12
+   },
+   {
+    "service": "memory_index",
+    "code": 472,
+    "proof": 78,
+    "per_100": 17
+   },
+   {
+    "service": "checkpoint_store",
+    "code": 63,
+    "proof": 234,
+    "per_100": 371
+   },
+   {
+    "service": "message_bus",
+    "code": 405,
+    "proof": 54,
+    "per_100": 13
+   }
+  ],
+  "store_code": 63,
+  "store_proof": 234,
+  "planted_bugs": 67,
+  "harmless_edits": 5,
+  "build_s_low": 5,
+  "build_s_high": 10,
+  "first_build_s": 225,
+  "stdio_programs": 9,
+  "network_services": 7
+ },
+ "compilers": {
+  "streams": 7,
+  "runs_each": 9,
+  "rattle_ahead": 6,
+  "rustc_ahead": 1,
+  "over": {
+   "chat_renderer": 1.9632,
+   "edit_applier": 3.6779,
+   "html_extractor": 1.2466,
+   "shell_checker": 1.4096,
+   "stream_calls": 0.8624,
+   "tokenizer": 2.0657,
+   "tool_guard": 1.176
+  },
+  "lowest": 0.8624,
+  "highest": 3.6779,
+  "median": 1.41,
+  "scanner_rattle_mb_s": 199.7,
+  "scanner_rustc_mb_s": 169.8
+ },
+ "worked": {
+  "notes": 3,
+  "held": 2,
+  "characters_in_all": 58,
+  "rare_high": 48,
+  "rare_low": 37,
+  "rare": 11,
+  "note_2": {
+   "characters": 14,
+   "length_part": 651,
+   "bottom": 1951,
+   "part": 1154,
+   "score": 12694
+  },
+  "note_0": {
+   "characters": 19,
+   "length_part": 884,
+   "bottom": 2184,
+   "part": 1031,
+   "score": 11341
+  },
+  "cap": 100,
+  "ask": 60,
+  "both": 120,
+  "turns": 50,
+  "whole": 1275,
+  "less": 25.5,
+  "splice": {
+   "text": "abaaba",
+   "quote": "aa",
+   "new": "x",
+   "front": "ab",
+   "back": "ba",
+   "out": "abxba",
+   "twice": "abaaaba"
+  }
+ },
+ "verdicts": {
+  "ahead": 13,
+  "level": 1,
+  "trade": 2,
+  "behind": 2,
+  "races": 18,
+  "by_section": {
+   "shell": "ahead",
+   "fence": "level",
+   "exact": "ahead",
+   "extractor": "trade",
+   "scanner": "ahead",
+   "early": "ahead",
+   "gantt": "ahead",
+   "canon": "ahead",
+   "keys": "behind",
+   "cutoff": "ahead",
+   "forged": "ahead",
+   "tail": "ahead",
+   "fair": "trade",
+   "affinity": "behind",
+   "reserve": "ahead",
+   "postings": "ahead",
+   "fsync": "ahead",
+   "cursors": "ahead"
+  },
+  "predictions_missed_in_part": 5,
+  "missed": {
+   "fair": "0.83 of first come first served, the bar was 0.7",
+   "early": "0.27 of the processor time of re-parsing, the bar was 0.1",
+   "exact": "counting first went wrong 35 times, the bar was 500",
+   "fence": "the current reference server leaked nothing in the rename race",
+   "keys": "28 times XGrammar's time a mask, the first bar was 2"
+  }
+ }
+}

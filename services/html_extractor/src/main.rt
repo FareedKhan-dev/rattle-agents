@@ -1,0 +1,1004 @@
+//! The web page to text extractor: it keeps a page's main text and drops its menus, footers, sidebars,
+//! scripts and link lists, so an agent reads the article and not the site around it.
+//!
+//! One forward pass reads the HTML: comments, doctypes and the bodies of `script`, `style`, `title`, `svg`,
+//! `template` and `textarea` are skipped; elements that are boilerplate by their tag (`nav`, `header`,
+//! `footer`, `aside`, `form`, `button`, `select`, `iframe`, `menu`, `dialog`) or by a word that starts a word of
+//! their `class` or `id` (`nav`, `menu`, `footer`, `sidebar`, `comment`, `share`, `social`, `related`, `cookie`,
+//! `banner`, ...) mute the text inside them; character references are decoded; and the text falls into blocks at
+//! every block-level tag. Then each block is kept or dropped by its words and its link density (the share of its text
+//! inside links), after boilerpipe's block classifier: a long block with few links is content, a short block is kept
+//! when it lies between the first and the last content block and is not mostly links, and a heading is kept when
+//! content follows it.
+//!
+//! What the verdict claims: the extractor and the request handling are total (every page gets an answer,
+//! on any bytes, and nothing panics), and `main`'s only system calls are reads, writes to standard output, and the
+//! heap's own. Its text against WCXB's gold text, and its time against trafilatura, are measured
+//! (`bench/html_extractor/extract_bench.py`).
+//!
+//! The protocol: each request is an 8-byte little-endian length and a page's bytes. Each reply is framed by its
+//! 8-byte length: `T` and the page's main text (blocks on their own lines). A request length past the cap gets the
+//! framed reply `B`, and the service stops.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// A request longer than this breaks the stream (256 MiB).
+const MAX_REQUEST: u64 = 268435456;
+/// At most this many elements are tracked as open; deeper ones are read as text inside their parent.
+const MAX_OPEN: usize = 512;
+/// The codes of the tag names `a` and `form`.
+const A: u64 = 0x61;
+const FORM: u64 = 0x666f726d;
+
+// ---- bytes ----
+
+/// Byte `j` of `s`, or 0 past its end.
+fn byte(s: &[u8], j: usize) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if j < s.len() { s[j] } else { 0 }
+}
+
+fn lower(b: u8) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn is_space(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12
+}
+
+fn is_letter(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn is_alnum(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    is_letter(b) || (b >= b'0' && b <= b'9')
+}
+
+/// Whether `pat` (lowercase) occurs at `i` of `s`, ignoring ASCII case.
+fn at(s: &[u8], i: usize, pat: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if i > s.len() || s.len() - i < pat.len() {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < pat.len() {
+        if lower(s[i + j]) != pat[j] {
+            return false;
+        }
+        j = j.saturating_add(1);
+    }
+    true
+}
+
+/// Where `pat` (lowercase) next occurs in `s` from `from` on, ignoring ASCII case, or the end of `s`.
+fn find(s: &[u8], from: usize, pat: &[u8]) -> usize
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = from;
+    while i < s.len() {
+        if at(s, i, pat) {
+            return i;
+        }
+        i = i.saturating_add(1);
+    }
+    s.len()
+}
+
+// ---- tag names ----
+
+/// A tag name's code: its first 8 bytes, lowercase, packed (the names this file asks about differ in them).
+fn code(s: &[u8], start: usize, end: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut c: u64 = 0;
+    let mut i = start;
+    let mut k: usize = 0;
+    while i < end && k < 8 {
+        c = c.saturating_mul(256).saturating_add(lower(byte(s, i)) as u64);
+        i = i.saturating_add(1);
+        k = k.saturating_add(1);
+    }
+    c
+}
+
+/// Whether a tag's code is one of: p div li ul ol h1 h2 h3 h4 h5 h6 br tr td th table article section main
+/// blockquote pre dd dt dl header footer nav aside figure figcaption form hr body caption address details.
+fn is_block(c: u64) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == 0x70 || c == 0x646976 || c == 0x6c69 || c == 0x756c || c == 0x6f6c || c == 0x6831 || c == 0x6832 ||
+        c == 0x6833 || c == 0x6834 || c == 0x6835 || c == 0x6836 || c == 0x6272 || c == 0x7472 || c == 0x7464 ||
+        c == 0x7468 || c == 0x7461626c65 || c == 0x61727469636c65 || c == 0x73656374696f6e || c == 0x6d61696e ||
+        c == 0x626c6f636b71756f || c == 0x707265 || c == 0x6464 || c == 0x6474 || c == 0x646c ||
+        c == 0x686561646572 || c == 0x666f6f746572 || c == 0x6e6176 || c == 0x6173696465 || c == 0x666967757265 ||
+        c == 0x6669676361707469 || c == 0x666f726d || c == 0x6872 || c == 0x626f6479 || c == 0x63617074696f6e ||
+        c == 0x61646472657373 || c == 0x64657461696c73
+}
+
+/// Whether a tag's code is one of: script style title svg template textarea. (`noscript` is read as markup: the
+/// crawler view of a forum can keep its posts there.)
+fn is_raw(c: u64) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == 0x736372697074 || c == 0x7374796c65 || c == 0x7469746c65 || c == 0x737667 || c == 0x74656d706c617465 ||
+        c == 0x7465787461726561
+}
+
+/// Whether a tag's code is one of: nav header footer aside form button select iframe menu dialog.
+fn is_skip(c: u64) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == 0x6e6176 || c == 0x686561646572 || c == 0x666f6f746572 || c == 0x6173696465 || c == 0x666f726d ||
+        c == 0x627574746f6e || c == 0x73656c656374 || c == 0x696672616d65 || c == 0x6d656e75 || c == 0x6469616c6f67
+}
+
+/// Whether a tag's code is one of: br img input meta link hr wbr source area base col embed param track.
+fn is_void(c: u64) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == 0x6272 || c == 0x696d67 || c == 0x696e707574 || c == 0x6d657461 || c == 0x6c696e6b || c == 0x6872 ||
+        c == 0x776272 || c == 0x736f75726365 || c == 0x61726561 || c == 0x62617365 || c == 0x636f6c ||
+        c == 0x656d626564 || c == 0x706172616d || c == 0x747261636b
+}
+
+/// Whether a tag's code is one of: html body main (frames of the whole page, never muted by their class).
+fn is_frame(c: u64) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == 0x68746d6c || c == 0x626f6479 || c == 0x6d61696e
+}
+
+/// Whether a tag's code is one of: h1 h2 h3 h4 h5 h6.
+fn is_heading(c: u64) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == 0x6831 || c == 0x6832 || c == 0x6833 || c == 0x6834 || c == 0x6835 || c == 0x6836
+}
+
+// ---- tags ----
+
+/// Whether a boilerplate word starts at `i` of an attribute value.
+fn boiler_at(s: &[u8], i: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    at(s, i, b"nav") || at(s, i, b"menu") || at(s, i, b"footer") || at(s, i, b"sidebar") || at(s, i, b"comment") ||
+        at(s, i, b"share") || at(s, i, b"social") || at(s, i, b"related") || at(s, i, b"cookie") ||
+        at(s, i, b"banner") || at(s, i, b"breadcrumb") || at(s, i, b"subscribe") || at(s, i, b"newsletter") ||
+        at(s, i, b"popup") || at(s, i, b"modal") || at(s, i, b"widget") || at(s, i, b"promo") ||
+        at(s, i, b"sponsor") || at(s, i, b"advert") || at(s, i, b"masthead") || at(s, i, b"pagination") ||
+        at(s, i, b"disqus")
+}
+
+/// Whether an attribute value (`s` from `start` to `end`) has a word that starts with a boilerplate word. Class
+/// names that only tag a topic or a layout (`category-...`, `tag-...`, `has-...`, `no-...`) are passed over.
+fn boiler_words(s: &[u8], start: usize, end: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = start;
+    let mut passing = false;
+    while i < end && i < s.len() {
+        let prev = if i > 0 { byte(s, i - 1) } else { b' ' };
+        let token_start = i == start || is_space(prev);
+        if token_start {
+            passing = at(s, i, b"category-") || at(s, i, b"tag-") || at(s, i, b"has-") || at(s, i, b"no-");
+        }
+        if !passing && (token_start || !is_alnum(prev)) && boiler_at(s, i) {
+            return true;
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Where an attribute value that starts at `from` ends: its closing quote `q` when quoted, else white space or `>`.
+fn value_end(s: &[u8], from: usize, q: u8, quoted: bool) -> usize
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if quoted {
+        if q == b'"' {
+            return find(s, from, b"\"");
+        }
+        return find(s, from, b"'");
+    }
+    let mut e = from;
+    while e < s.len() {
+        let c = s[e];
+        if is_space(c) || c == b'>' {
+            break;
+        }
+        e = e.saturating_add(1);
+    }
+    e
+}
+
+/// One tag read from the page.
+struct Tag {
+    /// Just past its `>`
+    end: usize,
+    /// Its name's code, and whether it closes an element or closes itself
+    name: u64,
+    closing: bool,
+    self_closing: bool,
+    /// Whether its `class` or `id` names boilerplate
+    boiler: bool,
+}
+
+impl Drop for Tag {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// Reads the tag that starts at `i` (`s[i]` is `<`), or `None` when `<` does not start a tag there.
+fn read_tag(s: &[u8], i: usize) -> Option<Tag>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut j = i.saturating_add(1);
+    let closing = byte(s, j) == b'/';
+    if closing {
+        j = j.saturating_add(1);
+    }
+    if !is_letter(byte(s, j)) {
+        return None;
+    }
+    let name_start = j;
+    while j < s.len() {
+        let c = s[j];
+        if is_space(c) || c == b'>' || c == b'/' {
+            break;
+        }
+        j = j.saturating_add(1);
+    }
+    let name = code(s, name_start, j);
+    let mut boiler = false;
+    let mut self_closing = false;
+    let mut after_eq = false;
+    // Attributes, up to the `>` that is not inside a quoted value
+    while j < s.len() {
+        let c = s[j];
+        if c == b'>' {
+            break;
+        }
+        if after_eq && (c == b'"' || c == b'\'') {
+            let close = value_end(s, j.saturating_add(1), c, true);
+            let next = close.saturating_add(1);
+            j = if next > j { next } else { j.saturating_add(1) };
+            after_eq = false;
+            continue;
+        }
+        if c == b'=' {
+            after_eq = true;
+        } else if !is_space(c) {
+            after_eq = false;
+        }
+        if c == b'/' && byte(s, j.saturating_add(1)) == b'>' {
+            self_closing = true;
+        }
+        let after_space = j > 0 && is_space(byte(s, j - 1));
+        let class = after_space && at(s, j, b"class=");
+        let id = after_space && at(s, j, b"id=");
+        if class || id {
+            let v = j.saturating_add(if class { 6 } else { 3 });
+            let q = byte(s, v);
+            let quoted = q == b'"' || q == b'\'';
+            let vs = if quoted { v.saturating_add(1) } else { v };
+            let ve = value_end(s, vs, q, quoted);
+            if boiler_words(s, vs, ve) {
+                boiler = true;
+            }
+            let after = if quoted { ve.saturating_add(1) } else { ve };
+            j = if after > j { after } else { j.saturating_add(1) };
+            continue;
+        }
+        j = j.saturating_add(1);
+    }
+    let end = if j < s.len() { j.saturating_add(1) } else { s.len() };
+    if end <= i {
+        return None;
+    }
+    Some(Tag { end, name, closing, self_closing, boiler })
+}
+
+// ---- text ----
+
+/// Code point `cp` as UTF-8: the bytes and how many of them are used.
+fn utf8(cp: u32) -> ([u8; 4], usize)
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out: [u8; 4] = [0; 4];
+    if cp < 0x80 {
+        out[0] = (cp % 256) as u8;
+        return (out, 1);
+    }
+    if cp < 0x800 {
+        out[0] = ((0xC0 | (cp >> 6)) % 256) as u8;
+        out[1] = ((0x80 | (cp & 0x3F)) % 256) as u8;
+        return (out, 2);
+    }
+    if cp < 0x10000 {
+        out[0] = ((0xE0 | (cp >> 12)) % 256) as u8;
+        out[1] = ((0x80 | ((cp >> 6) & 0x3F)) % 256) as u8;
+        out[2] = ((0x80 | (cp & 0x3F)) % 256) as u8;
+        return (out, 3);
+    }
+    out[0] = ((0xF0 | ((cp >> 18) & 0x07)) % 256) as u8;
+    out[1] = ((0x80 | ((cp >> 12) & 0x3F)) % 256) as u8;
+    out[2] = ((0x80 | ((cp >> 6) & 0x3F)) % 256) as u8;
+    out[3] = ((0x80 | (cp & 0x3F)) % 256) as u8;
+    (out, 4)
+}
+
+/// The text being gathered: every kept byte of every block, back to back, and the current block's counts.
+struct Text {
+    all: Vec<u8>,
+    /// Whether white space came since the last byte kept (written as one space before the next byte)
+    space: bool,
+    /// The current block's start in `all`, its bytes inside links, and whether it is a heading
+    start: usize,
+    link: usize,
+    heading: bool,
+    /// Finished blocks: start, end, bytes inside links, heading
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    links: Vec<usize>,
+    heads: Vec<bool>,
+}
+
+impl Drop for Text {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// Adds one byte of page text: white space becomes one space between words, none at a block's start.
+fn add(text: &mut Text, b: u8, in_link: bool)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if is_space(b) {
+        text.space = true;
+        return;
+    }
+    if text.space && text.all.len() > text.start {
+        text.all.push(b' ');
+    }
+    text.space = false;
+    text.all.push(b);
+    if in_link {
+        text.link = text.link.saturating_add(1);
+    }
+}
+
+/// Adds code point `cp` as UTF-8 (a no-break space as a space).
+fn add_cp(text: &mut Text, cp: u32, in_link: bool)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if cp == 0x20 || cp == 0xA0 {
+        add(text, b' ', in_link);
+        return;
+    }
+    let (bytes, n) = utf8(cp);
+    let mut q: usize = 0;
+    while q < n && q < 4 {
+        add(text, bytes[q], in_link);
+        q = q.saturating_add(1);
+    }
+}
+
+/// Ends the current block (kept when it has text) and starts the next.
+fn boundary(text: &mut Text)
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let end = text.all.len();
+    if end > text.start {
+        text.starts.push(text.start);
+        text.ends.push(end);
+        text.links.push(text.link);
+        text.heads.push(text.heading);
+    }
+    text.start = end;
+    text.link = 0;
+    text.heading = false;
+    text.space = false;
+}
+
+/// The named character reference at `j` (just past its `&`): its code point and length, or length 0.
+fn entity(s: &[u8], j: usize) -> (u32, usize)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if at(s, j, b"amp;") {
+        return (0x26, 4);
+    }
+    if at(s, j, b"lt;") {
+        return (0x3C, 3);
+    }
+    if at(s, j, b"gt;") {
+        return (0x3E, 3);
+    }
+    if at(s, j, b"quot;") {
+        return (0x22, 5);
+    }
+    if at(s, j, b"apos;") {
+        return (0x27, 5);
+    }
+    if at(s, j, b"nbsp;") {
+        return (0x20, 5);
+    }
+    if at(s, j, b"mdash;") {
+        return (0x2014, 6);
+    }
+    if at(s, j, b"ndash;") {
+        return (0x2013, 6);
+    }
+    if at(s, j, b"hellip;") {
+        return (0x2026, 7);
+    }
+    if at(s, j, b"rsquo;") {
+        return (0x2019, 6);
+    }
+    if at(s, j, b"lsquo;") {
+        return (0x2018, 6);
+    }
+    if at(s, j, b"ldquo;") {
+        return (0x201C, 6);
+    }
+    if at(s, j, b"rdquo;") {
+        return (0x201D, 6);
+    }
+    if at(s, j, b"copy;") {
+        return (0xA9, 5);
+    }
+    if at(s, j, b"reg;") {
+        return (0xAE, 4);
+    }
+    if at(s, j, b"trade;") {
+        return (0x2122, 6);
+    }
+    if at(s, j, b"euro;") {
+        return (0x20AC, 5);
+    }
+    if at(s, j, b"pound;") {
+        return (0xA3, 6);
+    }
+    if at(s, j, b"laquo;") {
+        return (0xAB, 6);
+    }
+    if at(s, j, b"raquo;") {
+        return (0xBB, 6);
+    }
+    if at(s, j, b"middot;") {
+        return (0xB7, 7);
+    }
+    if at(s, j, b"bull;") {
+        return (0x2022, 5);
+    }
+    if at(s, j, b"times;") {
+        return (0xD7, 6);
+    }
+    if at(s, j, b"deg;") {
+        return (0xB0, 4);
+    }
+    if at(s, j, b"eacute;") {
+        return (0xE9, 7);
+    }
+    if at(s, j, b"egrave;") {
+        return (0xE8, 7);
+    }
+    if at(s, j, b"aacute;") {
+        return (0xE1, 7);
+    }
+    if at(s, j, b"agrave;") {
+        return (0xE0, 7);
+    }
+    if at(s, j, b"iacute;") {
+        return (0xED, 7);
+    }
+    if at(s, j, b"oacute;") {
+        return (0xF3, 7);
+    }
+    if at(s, j, b"uacute;") {
+        return (0xFA, 7);
+    }
+    if at(s, j, b"auml;") {
+        return (0xE4, 5);
+    }
+    if at(s, j, b"ouml;") {
+        return (0xF6, 5);
+    }
+    if at(s, j, b"uuml;") {
+        return (0xFC, 5);
+    }
+    if at(s, j, b"szlig;") {
+        return (0xDF, 6);
+    }
+    if at(s, j, b"ccedil;") {
+        return (0xE7, 7);
+    }
+    if at(s, j, b"ntilde;") {
+        return (0xF1, 7);
+    }
+    (0, 0)
+}
+
+/// Decodes the character reference at `i` (`s[i]` is `&`) into the text, or adds `&` alone. Gives where to go on.
+fn reference(s: &[u8], i: usize, text: &mut Text, in_link: bool) -> usize
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let j = i.saturating_add(1);
+    if byte(s, j) == b'#' {
+        let hex = lower(byte(s, j.saturating_add(1))) == b'x';
+        let first = if hex { j.saturating_add(2) } else { j.saturating_add(1) };
+        let last = first.saturating_add(8);
+        let mut k = first;
+        let mut cp: u32 = 0;
+        while k < s.len() && k < last {
+            let lb = lower(s[k]);
+            let digit = lb >= b'0' && lb <= b'9';
+            let letter = hex && lb >= b'a' && lb <= b'f';
+            if !digit && !letter {
+                break;
+            }
+            let d: u32 = if digit {
+                if lb >= b'0' { (lb - b'0') as u32 } else { 0 }
+            } else {
+                if lb >= b'a' { (lb - b'a') as u32 + 10 } else { 0 }
+            };
+            cp = cp.saturating_mul(if hex { 16 } else { 10 }).saturating_add(d);
+            k = k.saturating_add(1);
+        }
+        if k > first {
+            let after = if byte(s, k) == b';' { k.saturating_add(1) } else { k };
+            let ok = cp > 0 && cp <= 0x10FFFF && (cp < 0xD800 || cp >= 0xE000);
+            add_cp(text, if ok { cp } else { 0xFFFD }, in_link);
+            return after;
+        }
+    }
+    let (cp, len) = entity(s, j);
+    if len > 0 {
+        add_cp(text, cp, in_link);
+        return j.saturating_add(len);
+    }
+    add(text, b'&', in_link);
+    j
+}
+
+// ---- the page ----
+
+/// The elements open while reading: their codes, whether each mutes its text, and the counts that follow from them.
+struct Reader {
+    names: [u64; 512],
+    mutes: [bool; 512],
+    depth: usize,
+    /// Open elements that mute their text, and open links
+    muted: usize,
+    links: usize,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// Opens an element (when fewer than `MAX_OPEN` are open).
+fn open(r: &mut Reader, name: u64, mute: bool)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let d = r.depth;
+    if d < MAX_OPEN {
+        r.names[d] = name;
+        r.mutes[d] = mute;
+        r.depth = d + 1;
+        if mute {
+            r.muted = r.muted.saturating_add(1);
+        }
+    }
+}
+
+/// Closes the nearest open element named `name`, and every element opened inside it.
+fn close(r: &mut Reader, name: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let depth = r.depth;
+    let mut k = depth;
+    while k > 0 {
+        k -= 1;
+        if k < MAX_OPEN && r.names[k] == name {
+            let mut q = k;
+            while q < depth && q < MAX_OPEN {
+                if r.mutes[q] && r.muted > 0 {
+                    r.muted -= 1;
+                }
+                q = q.saturating_add(1);
+            }
+            r.depth = k;
+            return;
+        }
+    }
+}
+
+/// Where the end tag of the raw text element `name` starts, from `from` on, or the end of `s`.
+fn find_close(s: &[u8], from: usize, name: u64) -> usize
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut letters: [u8; 8] = [0; 8];
+    let mut n: usize = 0;
+    let mut c = name;
+    while c > 0 && n < 8 {
+        letters[n] = (c % 256) as u8;
+        c /= 256;
+        n += 1;
+    }
+    let mut pat: Vec<u8> = Vec::new();
+    pat.push(b'<');
+    pat.push(b'/');
+    while n > 0 {
+        n -= 1;
+        pat.push(letters[n]);
+    }
+    find(s, from, pat.as_slice())
+}
+
+/// Reads the markup or text at `i` into the text and the open elements. Gives where to read next. With `strict`
+/// off, class words and forms mute nothing.
+fn step(s: &[u8], i: usize, text: &mut Text, r: &mut Reader, strict: bool) -> usize
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let b = byte(s, i);
+    if b == b'<' {
+        if at(s, i, b"<!--") {
+            return find(s, i.saturating_add(4), b"-->").saturating_add(3);
+        }
+        let next = byte(s, i.saturating_add(1));
+        if next == b'!' || next == b'?' {
+            return find(s, i.saturating_add(1), b">").saturating_add(1);
+        }
+        let Some(tag) = read_tag(s, i) else {
+            if r.muted == 0 {
+                add(text, b, r.links > 0);
+            }
+            return i.saturating_add(1);
+        };
+        if is_block(tag.name) {
+            boundary(text);
+        }
+        if tag.closing {
+            if tag.name == A {
+                r.links = 0;
+            }
+            close(r, tag.name);
+            return tag.end;
+        }
+        if is_raw(tag.name) {
+            // A raw text element's body is not markup: skip to its end tag
+            let close_at = find_close(s, tag.end, tag.name);
+            return find(s, close_at, b">").saturating_add(1);
+        }
+        if tag.name == A && !tag.self_closing {
+            r.links = 1;
+        }
+        if is_heading(tag.name) {
+            text.heading = true;
+        }
+        if !tag.self_closing && !is_void(tag.name) {
+            let by_tag = is_skip(tag.name) && (strict || tag.name != FORM);
+            let by_class = strict && tag.boiler && !is_frame(tag.name);
+            open(r, tag.name, by_tag || by_class);
+        }
+        return tag.end;
+    }
+    if b == b'&' {
+        if r.muted == 0 {
+            return reference(s, i, text, r.links > 0);
+        }
+        return i.saturating_add(1);
+    }
+    if r.muted == 0 {
+        add(text, b, r.links > 0);
+    }
+    i.saturating_add(1)
+}
+
+/// The page's blocks of text, with their links and headings.
+fn read_page(s: &[u8], strict: bool) -> Text
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut text = Text {
+        all: Vec::new(),
+        space: false,
+        start: 0,
+        link: 0,
+        heading: false,
+        starts: Vec::new(),
+        ends: Vec::new(),
+        links: Vec::new(),
+        heads: Vec::new(),
+    };
+    let mut r = Reader { names: [0; 512], mutes: [false; 512], depth: 0, muted: 0, links: 0 };
+    let mut i: usize = 0;
+    while i < s.len() {
+        let next = step(s, i, &mut text, &mut r, strict);
+        i = if next > i { next } else { i.saturating_add(1) };
+    }
+    boundary(&mut text);
+    text
+}
+
+// ---- choosing the blocks ----
+
+/// How many words a stretch of text has.
+fn words(s: &[u8], start: usize, end: usize) -> usize
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut count: usize = 0;
+    let mut inside = false;
+    let mut i = start;
+    while i < end && i < s.len() {
+        if s[i] == b' ' {
+            inside = false;
+        } else if !inside {
+            inside = true;
+            count = count.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    count
+}
+
+/// Whether block `k` reads as content: enough words, and at most a third of its text inside links.
+fn content(text: &Text, k: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if k >= text.starts.len() || k >= text.ends.len() || k >= text.links.len() {
+        return false;
+    }
+    let start = text.starts[k];
+    let end = text.ends[k];
+    let size = if end > start { end - start } else { 0 };
+    if text.links[k].saturating_mul(3) > size {
+        return false;
+    }
+    let w = words(text.all.as_slice(), start, end);
+    let last = if end > 0 { byte(text.all.as_slice(), end - 1) } else { 0 };
+    let sentence = last == b'.' || last == b'!' || last == b'?' || last == b':' || last == b'"';
+    w >= 12 || (w >= 5 && sentence)
+}
+
+/// Whether block `k` is kept: a content block; inside the span from the first content block to the last, any block
+/// with at most half of its text inside links (short paragraphs, list items, subheadings); and a heading that content
+/// follows within two blocks.
+fn kept(text: &Text, keep: &[bool], k: usize, first: usize, last: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if k >= keep.len() {
+        return false;
+    }
+    if keep[k] {
+        return true;
+    }
+    if k >= first && k <= last && k < text.starts.len() && k < text.ends.len() && k < text.links.len() {
+        let start = text.starts[k];
+        let end = text.ends[k];
+        let size = if end > start { end - start } else { 0 };
+        return text.links[k].saturating_mul(2) <= size;
+    }
+    let k1 = k.saturating_add(1);
+    let k2 = k.saturating_add(2);
+    let after = k1 < keep.len() && keep[k1];
+    if k < text.heads.len() && text.heads[k] {
+        return after || (k2 < keep.len() && keep[k2]);
+    }
+    false
+}
+
+/// Appends `bytes` from `start` to `end`.
+fn push_range(out: &mut Vec<u8>, bytes: &[u8], start: usize, end: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = start;
+    while i < end && i < bytes.len() {
+        out.push(bytes[i]);
+        i = i.saturating_add(1);
+    }
+}
+
+/// The page's main text read one way: its kept blocks, each on its own line.
+fn extract_with(page: &[u8], strict: bool) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let text = read_page(page, strict);
+    let n = text.starts.len();
+    let mut keep: Vec<bool> = Vec::new();
+    // The first and last content blocks (first > last when there is none)
+    let mut first: usize = n;
+    let mut last: usize = 0;
+    let mut k: usize = 0;
+    while k < n {
+        let c = content(&text, k);
+        keep.push(c);
+        if c {
+            if first == n {
+                first = k;
+            }
+            last = k;
+        }
+        k = k.saturating_add(1);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut m: usize = 0;
+    while m < n {
+        if kept(&text, keep.as_slice(), m, first, last) && m < text.starts.len() && m < text.ends.len() {
+            if out.len() > 0 {
+                out.push(b'\n');
+            }
+            push_range(&mut out, text.all.as_slice(), text.starts[m], text.ends[m]);
+        }
+        m = m.saturating_add(1);
+    }
+    out
+}
+
+/// The page's main text. When the strict reading keeps fewer than 20 words (a class word or a form can wrap the
+/// whole page), the page is read again with only the boilerplate tags muted, and the longer text is kept.
+fn extract(page: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let first = extract_with(page, true);
+    if words(first.as_slice(), 0, first.len()) >= 20 {
+        return first;
+    }
+    let second = extract_with(page, false);
+    if second.len() > first.len() { second } else { first }
+}
+
+// ---- replies ----
+
+/// Appends `n` as 8 bytes, least significant first.
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k = k.saturating_add(1);
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+/// The 8-byte little-endian number at the front of `bytes`, or `None` when there are fewer than 8 bytes.
+fn read_u64(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if bytes.len() < 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Answers every complete request at the front of `pending`. Gives the framed replies, how many bytes of `pending`
+/// they used, and whether the stream is broken (a request length past the cap).
+fn answer_ready(pending: &[u8]) -> (Vec<u8>, usize, bool)
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut replies: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while at < pending.len() && pending.len() - at >= 8 {
+        let (_, rest) = pending.split_at(at);
+        let (header, body) = rest.split_at(8);
+        let Some(len64) = read_u64(header) else {
+            return (replies, at, true);
+        };
+        if len64 > MAX_REQUEST {
+            return (replies, at, true);
+        }
+        let len = len64 as usize;
+        if len > body.len() {
+            break;
+        }
+        let (record, _) = body.split_at(len);
+        let text = extract(record);
+        push_u64(&mut replies, (text.len() as u64).saturating_add(1));
+        replies.push(b'T');
+        push_bytes(&mut replies, text.as_slice());
+        at = at.saturating_add(8).saturating_add(len);
+    }
+    (replies, at, false)
+}
+
+/// The bytes of `pending` from `used` on.
+fn rest_of(pending: &[u8], used: usize) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest: Vec<u8> = Vec::new();
+    if used <= pending.len() {
+        let (_, tail) = pending.split_at(used);
+        push_bytes(&mut rest, tail);
+    }
+    rest
+}
+
+// ---- input and output ----
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(c) => c,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            return if pending.len() == 0 { 0 } else { 1 };
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            pending.push(b);
+        }
+        let (replies, used, broken) = answer_ready(pending.as_slice());
+        if write_all(replies.as_slice()).is_err() {
+            return 2;
+        }
+        if broken {
+            let mut last: Vec<u8> = Vec::new();
+            push_u64(&mut last, 1);
+            last.push(b'B');
+            let _ = write_all(last.as_slice());
+            return 1;
+        }
+        // Only answered requests leave; an unfinished one stays in place, so a long page is never copied per read
+        if used > 0 {
+            pending = rest_of(pending.as_slice(), used);
+        }
+    }
+}

@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.stream_calls.crate.given use
+    impl-Parser-advance-given, impl-Parser-emit_call-given, impl-Parser-search-given, push_u64-given,
+    serve_stdin-given, write_all-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+-- Both scans run over the eight words.
+abbrev pub impl-Parser-advance {𝓁} : impl-Parser-advance-given {𝓁, _}
+impl-Parser-advance = record {
+  loop-i = λ now. now.i ≤ 8;
+  loop-i-measure = λ now. 8 - now.i;
+  loop-j = λ now. now.j ≤ 8;
+  loop-j-measure = λ now. 8 - now.j;
+}
+
+-- The held bytes of a failed `</parameter>` match go back to the value, one at a time.
+abbrev pub impl-Parser-search {𝓁} : impl-Parser-search-given {𝓁, _}
+impl-Parser-search = record {
+  loop-k = λ now. now.k ≤ now.held;
+  loop-k-measure = λ now. now.held - now.k;
+}
+
+abbrev pub impl-Parser-emit_call {𝓁} : impl-Parser-emit_call-given {𝓁, _}
+impl-Parser-emit_call = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.self.params - now.i;
+}
+
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record { loop-bytes = λ now. ⊤ }
+
+abbrev pub serve_stdin {𝓁} : serve_stdin-given {𝓁, _}
+serve_stdin = record {
+  loop-buffer = λ now. length now.buffer ≡ 4096;
+  loop-b = λ now. length now.buffer ≡ 4096;
+}

@@ -1,0 +1,25 @@
+{
+ "cases": {
+  "prefix": {
+   "leaks": false,
+   "read_reply": "Error: access denied, the path is outside the workspace",
+   "writes": false
+  },
+  "file": {
+   "leaks": false,
+   "read_reply": "Error: the path leaves the workspace",
+   "writes": false
+  },
+  "folder": {
+   "leaks": false,
+   "read_reply": "Error: the path leaves the workspace",
+   "writes": false
+  }
+ },
+ "reads_a_plain_file": true,
+ "race": {
+  "reads": 2000,
+  "leaked": 0,
+  "secret_still_outside": true
+ }
+}

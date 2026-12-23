@@ -1,0 +1,35 @@
+[
+  {
+    "what": "an extra system call: every reply also written to standard error",
+    "expect": "in serve",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "                let reply = answer(store, pending_line.as_slice());\n",
+        "new": "                let reply = answer(store, pending_line.as_slice());\n                let _ = std::io::write(2, reply.as_slice());\n"
+      }
+    ]
+  },
+  {
+    "what": "the key order compares past the end of the shorter key",
+    "expect": "in less",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while i < a.len() && i < b.len() {\n        if a[i] != b[i] {\n            return a[i] < b[i];\n",
+        "new": "    while i < a.len() {\n        if a[i] != b[i] {\n            return a[i] < b[i];\n"
+      }
+    ]
+  },
+  {
+    "what": "the request number parser multiplies without a check, so a long number overflows",
+    "expect": "in number",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        value = match value.checked_mul(10) {\n            Some(v) => v,\n            None => return None,\n        };\n",
+        "new": "        value = value * 10;\n"
+      }
+    ]
+  }
+]

@@ -1,0 +1,68 @@
+{
+ "seed": 3,
+ "calls": 500,
+ "same_call": {
+  "order": {
+   "asked": 500,
+   "hits": {
+    "ours": 500,
+    "python": 500,
+    "javascript": 500
+   }
+  },
+  "spacing": {
+   "asked": 500,
+   "hits": {
+    "ours": 500,
+    "python": 500,
+    "javascript": 500
+   }
+  },
+  "escapes": {
+   "asked": 500,
+   "hits": {
+    "ours": 500,
+    "python": 500,
+    "javascript": 500
+   }
+  },
+  "numbers": {
+   "asked": 500,
+   "hits": {
+    "ours": 500,
+    "python": 0,
+    "javascript": 500
+   }
+  }
+ },
+ "another_call": {
+  "changed_argument": {
+   "pairs": 500,
+   "wrong_hits": {
+    "ours": 0,
+    "python": 0,
+    "javascript": 0
+   }
+  },
+  "ids_past_2_53": {
+   "pairs": 500,
+   "wrong_hits": {
+    "ours": 0,
+    "python": 0,
+    "javascript": 500
+   }
+  },
+  "decimals_past_17_digits": {
+   "pairs": 500,
+   "wrong_hits": {
+    "ours": 0,
+    "python": 500,
+    "javascript": 500
+   }
+  }
+ },
+ "lookup_us_median": {
+  "ours_over_tcp": 56.8,
+  "python_in_process": 15.6
+ }
+}

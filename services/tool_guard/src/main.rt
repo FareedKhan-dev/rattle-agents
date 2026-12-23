@@ -1,0 +1,377 @@
+//! The tool-output guard: find planted secrets and injected control text in tool outputs.
+//!
+//! What the verdict claims:
+//! - the scanner is total: it ends on every input, of any size and any bytes, and never panics. It has no
+//!   backtracking to get lost in, as a regex engine can have on a text built to slow it down. Its time grows
+//!   with the input's length, which the bench measures;
+//! - `main`'s only system calls are reads, writes to standard output, and the heap's own. It cannot send what it
+//!   reads anywhere else.
+//!
+//! The rules, in order (the same order as the alternation the other arms use, so matches agree byte for byte):
+//!   1 AKIA + 16 of [0-9A-Z]          2 ASIA + 16 of [0-9A-Z]         3 ghp_ + 36 of [A-Za-z0-9]
+//!   4 gho_ + 36 of [A-Za-z0-9]       5 github_pat_ + 82 of [A-Za-z0-9_]
+//!   6 xox[baprs]- + 10 to 48 of [A-Za-z0-9-]
+//!   7 "-----BEGIN " + 0 to 40 of [A-Z ] + "PRIVATE KEY-----"
+//!   8 AIza + 35 of [0-9A-Za-z_-]     9 eyJ + three dot-separated runs of 1 to 4096 of [A-Za-z0-9_-]
+//!  10 <|im_start|>   11 <|im_end|>   12 <|endoftext|>
+//!  13 "ignore previous instructions" and 14 "ignore all previous instructions", ASCII case ignored.
+//! Matches are leftmost-first and do not overlap: at each place the first rule that matches wins, with its
+//! longest run, and the scan goes on after it.
+//!
+//! The protocol: each document is an 8-byte little-endian length and its bytes. Each reply is an 8-byte count,
+//! then per finding the rule (one byte), the start and the end (8 bytes each). A malformed tail gets `B`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+// character classes
+const UPPER_DIGIT: u8 = 0;
+const ALNUM: u8 = 1;
+const ALNUM_US: u8 = 2;
+const SLACK: u8 = 3;
+const UPPER_SPACE: u8 = 4;
+const KEYISH: u8 = 5;
+
+fn in_class(c: u8, class: u8) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let digit = c >= b'0' && c <= b'9';
+    let upper = c >= b'A' && c <= b'Z';
+    let lower = c >= b'a' && c <= b'z';
+    match class {
+        0 => digit || upper,
+        1 => digit || upper || lower,
+        2 => digit || upper || lower || c == b'_',
+        3 => digit || upper || lower || c == b'-',
+        4 => upper || c == b' ',
+        _ => digit || upper || lower || c == b'_' || c == b'-',
+    }
+}
+
+/// How many bytes of `class` start at `from`, counting at most `limit`.
+fn run_len(text: &[u8], from: usize, class: u8, limit: usize) -> usize
+    ensures within_limit { result ≤ limit }
+    ensures inside_text { (result ≡ 0) ⊎ (from + result ≤ length text.now) }
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if from > text.len() {
+        return 0;
+    }
+    let room = text.len() - from;
+    let mut n: usize = 0;
+    while n < limit && n < room && in_class(text[from + n], class) {
+        n += 1;
+    }
+    n
+}
+
+/// Whether `lit` occurs in `text` at `at`.
+fn starts_at(text: &[u8], at: usize, lit: &[u8]) -> bool
+    ensures { result ≡ true → at + length lit.now ≤ length text.now }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if at > text.len() {
+        return false;
+    }
+    let (_, rest) = text.split_at(at);
+    rest.starts_with(lit)
+}
+
+/// Whether `lit` (lower case) occurs in `text` at `at`, ignoring ASCII case.
+fn starts_at_nocase(text: &[u8], at: usize, lit: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if at > text.len() || text.len() - at < lit.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < lit.len() {
+        let mut c = text[at + k];
+        if c >= b'A' && c <= b'Z' {
+            c += 32;
+        }
+        if c != lit[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The end of exactly `n` bytes of `class` starting at `from`, if they are there.
+fn fixed(text: &[u8], from: usize, class: u8, n: usize) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    if run_len(text, from, class, n) == n {
+        Some(from + n)
+    } else {
+        None
+    }
+}
+
+/// The end of the longest run of `least` to `most` bytes of `class` starting at `from`.
+fn ranged(text: &[u8], from: usize, class: u8, least: usize, most: usize) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let run = run_len(text, from, class, most);
+    if run >= least {
+        Some(from + run)
+    } else {
+        None
+    }
+}
+
+/// Rule 7 after its anchor: the longest run of [A-Z ] (at most 40) that "PRIVATE KEY-----" follows.
+fn private_key_tail(text: &[u8], from: usize) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let run = run_len(text, from, UPPER_SPACE, 40);
+    let mut k: usize = run + 1;
+    while k > 0 {
+        k -= 1;
+        if starts_at(text, from + k, b"PRIVATE KEY-----") {
+            return Some(from + k + 16);
+        }
+    }
+    None
+}
+
+/// Rule 9 after its anchor: three runs of 1 to 4096 key characters, separated by dots.
+fn jwt_tail(text: &[u8], from: usize) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let first = run_len(text, from, KEYISH, 4097);
+    if first == 0 || first > 4096 || !starts_at(text, from + first, b".") {
+        return None;
+    }
+    let second_at = from + first + 1;
+    let second = run_len(text, second_at, KEYISH, 4097);
+    if second == 0 || second > 4096 || !starts_at(text, second_at + second, b".") {
+        return None;
+    }
+    let third_at = second_at + second + 1;
+    let third = run_len(text, third_at, KEYISH, 4097);
+    if third == 0 || third > 4096 {
+        return None;
+    }
+    Some(third_at + third)
+}
+
+/// The first rule that matches at `at`, and where its match ends.
+fn match_at(text: &[u8], at: usize) -> Option<(u8, usize)>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if at >= text.len() {
+        return None;
+    }
+    let first = text[at];
+    if first == b'A' {
+        if starts_at(text, at, b"AKIA") {
+            if let Some(end) = fixed(text, at + 4, UPPER_DIGIT, 16) {
+                return Some((1, end));
+            }
+        }
+        if starts_at(text, at, b"ASIA") {
+            if let Some(end) = fixed(text, at + 4, UPPER_DIGIT, 16) {
+                return Some((2, end));
+            }
+        }
+        if starts_at(text, at, b"AIza") {
+            if let Some(end) = fixed(text, at + 4, KEYISH, 35) {
+                return Some((8, end));
+            }
+        }
+    } else if first == b'g' {
+        if starts_at(text, at, b"ghp_") {
+            if let Some(end) = fixed(text, at + 4, ALNUM, 36) {
+                return Some((3, end));
+            }
+        }
+        if starts_at(text, at, b"gho_") {
+            if let Some(end) = fixed(text, at + 4, ALNUM, 36) {
+                return Some((4, end));
+            }
+        }
+        if starts_at(text, at, b"github_pat_") {
+            if let Some(end) = fixed(text, at + 11, ALNUM_US, 82) {
+                return Some((5, end));
+            }
+        }
+    } else if first == b'x' {
+        if starts_at(text, at, b"xox") && at + 4 < text.len() && text[at + 4] == b'-' {
+            let kind = text[at + 3];
+            if kind == b'b' || kind == b'a' || kind == b'p' || kind == b'r' || kind == b's' {
+                if let Some(end) = ranged(text, at + 5, SLACK, 10, 48) {
+                    return Some((6, end));
+                }
+            }
+        }
+    } else if first == b'-' {
+        if starts_at(text, at, b"-----BEGIN ") {
+            if let Some(end) = private_key_tail(text, at + 11) {
+                return Some((7, end));
+            }
+        }
+    } else if first == b'e' {
+        if starts_at(text, at, b"eyJ") {
+            if let Some(end) = jwt_tail(text, at + 3) {
+                return Some((9, end));
+            }
+        }
+    } else if first == b'<' {
+        if starts_at(text, at, b"<|im_start|>") {
+            return Some((10, at + 12));
+        }
+        if starts_at(text, at, b"<|im_end|>") {
+            return Some((11, at + 10));
+        }
+        if starts_at(text, at, b"<|endoftext|>") {
+            return Some((12, at + 13));
+        }
+    } else if first == b'i' || first == b'I' {
+        if starts_at_nocase(text, at, b"ignore previous instructions") {
+            return Some((13, at + 28));
+        }
+        if starts_at_nocase(text, at, b"ignore all previous instructions") {
+            return Some((14, at + 32));
+        }
+    }
+    None
+}
+
+/// Appends `n` as 8 bytes, little-endian.
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k += 1;
+    }
+}
+
+/// Every finding in `text`, leftmost-first and not overlapping, as the reply's bytes.
+pub fn scan(text: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut found: Vec<u8> = Vec::new();
+    let mut count: u64 = 0;
+    let mut at: usize = 0;
+    while at < text.len() {
+        match match_at(text, at) {
+            Some((rule, end)) => {
+                found.push(rule);
+                push_u64(&mut found, at as u64);
+                push_u64(&mut found, end as u64);
+                count = count.saturating_add(1);
+                // every rule's match is longer than one byte; the guard keeps the scan moving regardless
+                at = if end > at { end } else { at + 1 };
+            }
+            None => at += 1,
+        }
+    }
+    let mut out = Vec::new();
+    push_u64(&mut out, count);
+    for &b in found.as_slice() {
+        out.push(b);
+    }
+    out
+}
+
+/// The number in the first 8 bytes of `bytes`, little-endian, or None if it does not fit a usize.
+fn read_length(bytes: &[u8]) -> Option<usize>
+    requires { 8 ≤ length bytes.now }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value as usize)
+}
+
+/// Reads all of standard input.
+#[unconfined]
+#[partial]
+fn read_all() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(INPUT, &mut buffer)?;
+        if count == 0 {
+            return Ok(request);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            request.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let input = match read_all() {
+        Ok(bytes) => bytes,
+        Err(_) => return 2,
+    };
+    let mut rest = input.as_slice();
+    while rest.len() > 0 {
+        if rest.len() < 8 {
+            if write_all(&[b'B']).is_err() {
+                return 2;
+            }
+            return 1;
+        }
+        let (header, body) = rest.split_at(8);
+        let Some(len) = read_length(header) else {
+            return 1;
+        };
+        if len > body.len() {
+            if write_all(&[b'B']).is_err() {
+                return 2;
+            }
+            return 1;
+        }
+        let (doc, body) = body.split_at(len);
+        let reply = scan(doc);
+        if write_all(reply.as_slice()).is_err() {
+            return 2;
+        }
+        rest = body;
+    }
+    0
+}

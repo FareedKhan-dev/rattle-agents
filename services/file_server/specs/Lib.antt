@@ -1,0 +1,4 @@
+-- What the file server says of the paths it hands to Linux: a string as `os::linux` defines it, which
+-- ends at its first zero and is at most 4096 bytes long.
+
+pub from Rattle.std.specs.System.Linux use is_string

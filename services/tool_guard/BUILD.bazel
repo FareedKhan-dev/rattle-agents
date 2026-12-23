@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The secret scanner: no text can crash it, its work on a text always ends, and it only reads and writes.
+# `bazel build //services/tool_guard` succeeds only when every proof checks.
+rattle_binary(
+    name = "tool_guard",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

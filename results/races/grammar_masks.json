@@ -1,0 +1,89 @@
+{
+ "seed": 3,
+ "tool_sets": 20,
+ "answers": 100,
+ "logits": 248320,
+ "versions": {
+  "xgrammar": "",
+  "llguidance": "1.11.0"
+ },
+ "engines": {
+  "ours": {
+   "positions": 6367,
+   "answer_tokens_refused": 0,
+   "mask_us_median": 96.5,
+   "mask_us_p99": 407.2,
+   "round_trip_us": 30.8
+  },
+  "xgrammar": {
+   "positions": 6367,
+   "answer_tokens_refused": 0,
+   "mask_us_median": 3.4,
+   "mask_us_p99": 11.9,
+   "prepare_ms_median": 614.57,
+   "prepare_ms_max": 998.3,
+   "positions_with_the_same_mask": 5862,
+   "positions_that_differ": 505,
+   "tokens_only_ours_allows": 88880,
+   "tokens_only_theirs_allows": 15150,
+   "examples": {
+    "ours only": {
+     "94": "b'\\xa1'",
+     "95": "b'\\xa2'"
+    },
+    "theirs only": {
+     "248045": "b'added token'",
+     "248047": "b'added token'"
+    }
+   }
+  },
+  "llguidance": {
+   "positions": 6367,
+   "answer_tokens_refused": 0,
+   "mask_us_median": 26.8,
+   "mask_us_p99": 3128.2,
+   "prepare_ms_median": 2.13,
+   "prepare_ms_max": 3.46,
+   "positions_with_the_same_mask": 3870,
+   "positions_that_differ": 2497,
+   "tokens_only_ours_allows": 94145,
+   "tokens_only_theirs_allows": 0,
+   "examples": {
+    "ours only": {
+     "61738": "b'<f'",
+     "69": "b'f'",
+     "2739": "b'func'",
+     "62": "b'_'",
+     "736": "b'_f'",
+     "7676": "b'<p'",
+     "79": "b'p'",
+     "875": "b'param'",
+     "94": "b'\\xa1'",
+     "95": "b'\\xa2'",
+     "26343": "b'=m'",
+     "76": "b'm'",
+     "2508": "b'mod'",
+     "27": "b'<'",
+     "248044": "b'added token'",
+     "7073": "b'_u'",
+     "66": "b'c'",
+     "435": "b'con'",
+     "28": "b'='",
+     "60922": "b'=q'",
+     "20741": "b'=i'",
+     "18941": "b'=c'",
+     "5674": "b'ci'",
+     "17572": "b'=f'",
+     "1435": "b'fl'",
+     "732": "b'ec'",
+     "52473": "b'eco'",
+     "3510": "b'fa'"
+    }
+   }
+  }
+ },
+ "ours_against_reference": {
+  "positions": 60,
+  "different": 0
+ }
+}

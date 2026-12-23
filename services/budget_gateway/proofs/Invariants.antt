@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.budget_gateway.crate.given use answer-given, main-given, number-given, push_number-given, serve-given, words-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- A loop that needs no fact of its own says so with the true proposition. The build names any loop left out.
+abbrev pub number {𝓁} : number-given {𝓁, _}
+number = record { loop-b = λ now. ⊤ }
+
+abbrev pub push_number {𝓁} : push_number-given {𝓁, _}
+push_number = record { loop-b = λ now. ⊤ }
+
+-- A word starts no later than the scan, and the scan stays inside the line.
+abbrev pub words {𝓁} : words-given {𝓁, _}
+words = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.line.now);
+  loop-i-measure = λ now. length now.line - now.i;
+}
+
+abbrev pub answer {𝓁} : answer-given {𝓁, _}
+answer = record { loop-value = λ now. ⊤ }
+
+abbrev pub serve {𝓁} : serve-given {𝓁, _}
+serve = record {
+  loop-stream = λ now. length now.buffer ≡ 4096;
+  loop-b = λ now. length now.buffer ≡ 4096;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-arg = λ now. ⊤;
+  loop-w = λ now. ⊤;
+  loop-listener = λ now. ⊤;
+}

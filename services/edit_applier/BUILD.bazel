@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The edit applier, with a full contract: what each of its three answers means is proved for every input.
+# `bazel build //services/edit_applier` succeeds only when every proof checks.
+rattle_binary(
+    name = "edit_applier",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

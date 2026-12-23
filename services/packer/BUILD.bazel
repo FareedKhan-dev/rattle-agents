@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The context packer: no history can crash it, its work on a request always ends, and it only reads and writes.
+# `bazel build //services/packer` succeeds only when every proof checks.
+rattle_binary(
+    name = "packer",
+    o3 = True,
+    deps = [
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,366 @@
+//! The agent budget gateway: grants a model call's estimated cost only if every budget it counts
+//! against (its key, its team, the whole gateway) has room, and settles the call's real cost later.
+//!
+//! What the verdict claims:
+//! - for every budget, at every moment and in every value the program holds, spent plus reserved is at most
+//!   the cap (`Budget`'s invariant, which verified code keeps true for every value, so for any schedule of the
+//!   worker threads that share the ledger behind one lock);
+//! - a reservation is granted only within the cap, and settling charges at most what was reserved and at most
+//!   the real cost (`settle`'s contract);
+//! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is ever
+//!   opened. This limit is part of the verdict. `main`'s own setup calls are stated, not proved.
+//! Forwarding a call to the model only after a grant is the client's code, and is tested, not proved.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `R key team amount` reserves `amount` on budgets `key`, `team` and 0 (the whole gateway): `G id` or `D`
+//!   `S id cost` settles reservation `id` with its real cost: `C charged`, or `U` for an unknown id
+//!   `Q budget` asks a budget's state: `B cap spent reserved`
+//! Arguments: `budget_gateway PORT WORKERS CAP0 CAP1 ...`; budget i gets CAPi.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// One budget. Verified code keeps `within` true for every `Budget` that exists.
+#[derive(Clone, Copy)]
+pub struct Budget {
+    cap: u64,
+    spent: u64,
+    reserved: u64,
+    ghost within: { spent + reserved ≤ cap },
+}
+
+impl Budget {
+    pub fn new(cap: u64) -> Budget
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        Budget { cap, spent: 0, reserved: 0 }
+    }
+
+    /// Whether `amount` more would still fit under the cap.
+    pub fn has_room(&self, amount: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        let used = self.spent + self.reserved;
+        amount <= self.cap - used
+    }
+
+    /// Reserves `amount` if it fits, and says whether it did. A refused reservation changes nothing.
+    pub fn try_reserve(&mut self, amount: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        let used = self.spent + self.reserved;
+        if amount > self.cap - used {
+            return false;
+        }
+        self.reserved = self.reserved + amount;
+        true
+    }
+
+    /// Releases a reservation of `amount` and charges the real `cost`, never more than was reserved.
+    pub fn settle(&mut self, amount: u64, cost: u64) -> u64
+        ensures at_most_reserved { result ≤ amount }
+        ensures at_most_cost { result ≤ cost }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+    {
+        let held = if amount < self.reserved { amount } else { self.reserved };
+        let charged = if cost < held { cost } else { held };
+        self.reserved = self.reserved - held;
+        self.spent = self.spent + charged;
+        charged
+    }
+}
+
+/// A granted reservation: which budgets it holds, and how much.
+#[derive(Clone, Copy)]
+pub struct Pending {
+    key: usize,
+    team: usize,
+    amount: u64,
+}
+
+/// Every budget and every reservation not yet settled. It lives behind one lock.
+#[derive(Drop)]
+pub struct Ledger {
+    budgets: Vec<Budget>,
+    pending: Vec<Option<Pending>>,
+}
+
+impl Ledger {
+    /// Reserves `amount` on budgets `key`, `team` and 0, all or none, and returns the reservation's id.
+    pub fn reserve(&mut self, key: usize, team: usize, amount: u64) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let count = self.budgets.len();
+        if key == 0 || team == 0 || key == team || key >= count || team >= count {
+            return None;
+        }
+        if !self.budgets[0].has_room(amount) || !self.budgets[key].has_room(amount) || !self.budgets[team].has_room(amount) {
+            return None;
+        }
+        // Each budget checks again as it reserves, so its invariant never rests on the check above
+        let a = self.budgets[0].try_reserve(amount);
+        let b = self.budgets[key].try_reserve(amount);
+        let c = self.budgets[team].try_reserve(amount);
+        if !(a && b && c) {
+            return None;
+        }
+        let id = self.pending.len();
+        self.pending.push(Some(Pending { key, team, amount }));
+        Some(id)
+    }
+
+    /// Settles reservation `id` with its real cost, and returns what was charged.
+    pub fn settle(&mut self, id: usize, cost: u64) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+    {
+        if id >= self.pending.len() {
+            return None;
+        }
+        let Some(held) = self.pending[id] else {
+            return None;
+        };
+        // `reserve` checked both indices; checking again keeps the indexing below provably in bounds
+        let count = self.budgets.len();
+        if held.key >= count || held.team >= count {
+            return None;
+        }
+        self.pending[id] = None;
+        let charged = self.budgets[0].settle(held.amount, cost);
+        let _ = self.budgets[held.key].settle(held.amount, cost);
+        let _ = self.budgets[held.team].settle(held.amount, cost);
+        Some(charged)
+    }
+
+    /// A budget's cap, spent and reserved amounts.
+    pub fn state(&self, budget: usize) -> Option<(u64, u64, u64)>
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        if budget >= self.budgets.len() {
+            return None;
+        }
+        let it = &self.budgets[budget];
+        Some((it.cap, it.spent, it.reserved))
+    }
+}
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Appends `n` in decimal.
+fn push_number(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let text = n.to_string();
+    for &b in text.as_bytes() {
+        out.push(b);
+    }
+}
+
+/// The words of a line, split at single spaces.
+fn words(line: &[u8]) -> Vec<&[u8]>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == b' ' {
+            found.push(line.split_at(i).0.split_at(start).1);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    found.push(line.split_at(start).1);
+    found
+}
+
+/// The reply to one request line.
+#[partial]
+fn answer(ledger: &Mutex<Ledger>, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let parts = words(line);
+    let mut out = Vec::new();
+    if parts.len() == 4 && parts[0] == b"R" {
+        let (Some(key), Some(team), Some(amount)) = (number(parts[1]), number(parts[2]), number(parts[3])) else {
+            out.push(b'?');
+            out.push(b'\n');
+            return out;
+        };
+        match ledger.lock().reserve(key as usize, team as usize, amount) {
+            Some(id) => {
+                out.push(b'G');
+                out.push(b' ');
+                push_number(&mut out, id as u64);
+            }
+            None => out.push(b'D'),
+        }
+    } else if parts.len() == 3 && parts[0] == b"S" {
+        let (Some(id), Some(cost)) = (number(parts[1]), number(parts[2])) else {
+            out.push(b'?');
+            out.push(b'\n');
+            return out;
+        };
+        match ledger.lock().settle(id as usize, cost) {
+            Some(charged) => {
+                out.push(b'C');
+                out.push(b' ');
+                push_number(&mut out, charged);
+            }
+            None => out.push(b'U'),
+        }
+    } else if parts.len() == 2 && parts[0] == b"Q" {
+        let state = match number(parts[1]) {
+            Some(budget) => ledger.lock().state(budget as usize),
+            None => None,
+        };
+        match state {
+            Some((cap, spent, reserved)) => {
+                out.push(b'B');
+                for value in [cap, spent, reserved] {
+                    out.push(b' ');
+                    push_number(&mut out, value);
+                }
+            }
+            None => out.push(b'U'),
+        }
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it.
+#[unconfined]
+#[partial]
+fn serve(ledger: &Mutex<Ledger>, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(ledger, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else {
+                pending_line.push(b);
+            }
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// starting threads, and the heap's) are stated here, not proved: std's call table has no row for starting a
+/// thread, so no limited function can start one. Each worker's whole loop carries the proved limit.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() < 3 {
+        return 2;
+    }
+    let (Some(port), Some(workers)) = (number(args[0].as_slice()), number(args[1].as_slice())) else {
+        return 2;
+    };
+    let mut budgets = Vec::new();
+    for arg in args.split_at(2).1 {
+        match number(arg.as_slice()) {
+            Some(cap) => budgets.push(Budget::new(cap)),
+            None => return 2,
+        }
+    }
+    if port > 65535 || workers == 0 || workers > 256 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    let ledger = Arc::new(Mutex::new(Ledger { budgets, pending: Vec::new() }));
+    // The other workers on threads of their own and the last one on this thread; none of them returns, so the
+    // ledger is never dropped
+    let mut w = 1;
+    while w < workers {
+        let (ledger, listener) = (ledger.clone(), listener.clone());
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, &ledger);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, &ledger);
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, ledger: &Mutex<Ledger>)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(ledger, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

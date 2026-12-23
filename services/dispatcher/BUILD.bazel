@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The dispatcher: no batch can crash it, and each worker makes socket calls only, so it opens no file.
+# `bazel build //services/dispatcher` succeeds only when every proof checks.
+rattle_binary(
+    name = "dispatcher",
+    o3 = True,
+    deps = [
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

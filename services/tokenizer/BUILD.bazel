@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The tokenizer: no text can crash it, its work on a request always ends, and it only reads and writes.
+# `bazel build //services/tokenizer` succeeds only when every proof checks.
+rattle_binary(
+    name = "tokenizer",
+    o3 = True,
+    deps = [
+        "//crates/bpe",
+        "@rattle//library/std",
+    ],
+)

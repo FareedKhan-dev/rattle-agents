@@ -1,0 +1,688 @@
+//! The stable context packer: it packs an agent's message history under a byte budget so that the
+//! packed history changes as rarely as possible from one turn to the next, and the model server's prefix cache
+//! keeps hitting.
+//!
+//! Three things break a prefix cache in an agent loop, and the packer removes each:
+//! - re-serialization: every message is written in canonical JSON (members sorted by decoded key, numbers as exact
+//!   decimals in one spelling, strings escaped one way, no whitespace), and a tool call's `arguments` string is
+//!   rewritten canonically too when it holds JSON, so one history always gives the same bytes;
+//! - a history trimmed a little on every turn: over the budget, the packer elides the oldest tool outputs in place,
+//!   all the way down to a lower mark, so the next turns append without touching the packed prefix again (the
+//!   cutoff, which the caller passes back on each turn, only moves forward);
+//! - one huge tool output: a tool output longer than the cap keeps its head and tail, and says how much was cut.
+//! System, user and assistant messages are never changed or dropped, and a tool output is elided only when its
+//! placeholder is shorter.
+//!
+//! What the verdict claims: the packer is total (every request gets an answer, and nothing panics), and
+//! `main`'s only system calls are reads, writes to standard output and the heap's own. That the packed history fits
+//! the budget whenever eliding tool outputs can make it fit, and that the packed text before the cutoff does not
+//! change while the cutoff stays, are tested against the Python reference (`bench/packer/pack_bench.py`).
+//!
+//! The protocol: each request is an 8-byte little-endian length and a JSON object
+//!   {"budget": B, "low": L, "cap": C, "cutoff": c, "messages": [...]}
+//! (B and L in bytes of packed text, L at most B; C in bytes of one tool output; c the cutoff of the last reply, 0
+//! at the start). Each reply is `P`, then the new cutoff, 1 when the packed text is over the budget even with every
+//! tool output before the cutoff elided (else 0), and the packed text's length, each an 8-byte little-endian number,
+//! then the packed messages as one JSON array; or `E` and one reason byte (1: not JSON, 2: not a request of this
+//! shape, 3: a message that cannot be written canonically); or `B` for a malformed tail, after which nothing more
+//! is read.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use json::{Doc, NODE_ARRAY, NODE_KEY, NODE_NUMBER, NODE_OBJECT, NODE_STRING};
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+// Why a request is refused.
+const NOT_JSON: u8 = 1;
+const NOT_REQUEST: u8 = 2;
+const NOT_CANONICAL: u8 = 3;
+
+// ---- canonical JSON (the memo cache's writer, plus tool-call arguments) ----
+
+/// Writes node `k` in canonical form: object members sorted by their decoded keys, strings re-escaped by
+/// `json::push_string`, numbers as exact decimals in one spelling (`push_number`), literals as written, no
+/// whitespace. A member named `arguments` whose value is a string is written by `canonical_inner`. Gives false,
+/// and the caller drops what was written, for a repeated object key, a number whose exponent has more than 15
+/// digits, or nesting deeper than `json::MAX_DEPTH`.
+fn canonical(out: &mut Vec<u8>, text: &[u8], doc: &Doc, k: usize, depth: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if depth > json::MAX_DEPTH || k >= nodes.len() {
+        return false;
+    }
+    let n = nodes[k];
+    if n.kind == NODE_STRING || n.kind == NODE_KEY {
+        let s = json::string(text, n);
+        json::push_string(out, s.as_slice());
+        return true;
+    }
+    if n.kind == NODE_NUMBER {
+        return push_number(out, text, n.start, n.end);
+    }
+    if n.kind == NODE_ARRAY {
+        out.push(b'[');
+        let mut child = n.first;
+        let mut any = false;
+        while child < nodes.len() {
+            if any {
+                out.push(b',');
+            }
+            any = true;
+            if !canonical(out, text, doc, child, depth + 1) {
+                return false;
+            }
+            let next = nodes[child].next;
+            if next <= child {
+                break;
+            }
+            child = next;
+        }
+        out.push(b']');
+        return true;
+    }
+    if n.kind == NODE_OBJECT {
+        let (keys, kids) = member_keys(nodes, text, k);
+        out.push(b'{');
+        let mut written: usize = 0;
+        let mut last: usize = 0;
+        while written < keys.len() {
+            let Some(best) = next_key(keys.as_slice(), last, written == 0) else {
+                return false;
+            };
+            if best >= keys.len() || best >= kids.len() {
+                return false;
+            }
+            if written > 0 {
+                out.push(b',');
+            }
+            json::push_string(out, keys[best].as_slice());
+            out.push(b':');
+            let kid = kids[best];
+            if equal(keys[best].as_slice(), b"arguments") && kid < nodes.len() && nodes[kid].kind == NODE_STRING {
+                canonical_inner(out, text, nodes[kid], depth + 1);
+            } else if !canonical(out, text, doc, kid, depth + 1) {
+                return false;
+            }
+            last = best;
+            written += 1;
+        }
+        out.push(b'}');
+        return true;
+    }
+    // null, true and false
+    push_span(out, text, n.start, n.end);
+    true
+}
+
+/// A string that holds JSON (a tool call's `arguments`) is written as a string of that JSON's canonical form; any
+/// other string, or one whose JSON has no canonical form, is written as it decodes. Nesting counts on from the
+/// string's own depth, so a string inside a string inside a string still ends.
+fn canonical_inner(out: &mut Vec<u8>, text: &[u8], n: json::Node, depth: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let s = json::string(text, n);
+    if depth > json::MAX_DEPTH {
+        json::push_string(out, s.as_slice());
+        return;
+    }
+    let Some(inner) = json::parse(s.as_slice()) else {
+        json::push_string(out, s.as_slice());
+        return;
+    };
+    // Read once, so the document is taken apart field by field when it is dropped
+    if inner.nodes.len() == 0 {
+        json::push_string(out, s.as_slice());
+        return;
+    }
+    let mut scratch = Vec::new();
+    if canonical(&mut scratch, s.as_slice(), &inner, 0, depth + 1) {
+        json::push_string(out, scratch.as_slice());
+    } else {
+        json::push_string(out, s.as_slice());
+    }
+}
+
+/// The decoded keys of object node `object`'s members, and the value node of each, in the text's order.
+fn member_keys(nodes: &[json::Node], text: &[u8], object: usize) -> (Vec<Vec<u8>>, Vec<usize>)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut kids: Vec<usize> = Vec::new();
+    if object >= nodes.len() {
+        return (keys, kids);
+    }
+    let mut child = nodes[object].first;
+    while child < nodes.len() {
+        let c = nodes[child];
+        if c.key < nodes.len() {
+            keys.push(json::string(text, nodes[c.key]));
+            kids.push(child);
+        }
+        if c.next <= child {
+            break;
+        }
+        child = c.next;
+    }
+    (keys, kids)
+}
+
+/// The member to write next: the one whose key is the smallest of those above `keys[last]` (above nothing when
+/// `first`). Gives `None` when two members share that key, and when no key is left.
+fn next_key(keys: &[Vec<u8>], last: usize, first: bool) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let floor: &[u8] = if first {
+        &[]
+    } else if last < keys.len() {
+        keys[last].as_slice()
+    } else {
+        return None;
+    };
+    let mut best: usize = keys.len();
+    let mut i: usize = 0;
+    while i < keys.len() {
+        let key = keys[i].as_slice();
+        let above = first || less(floor, key);
+        if above {
+            if best >= keys.len() || less(key, keys[best].as_slice()) {
+                best = i;
+            } else if equal(key, keys[best].as_slice()) {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if best < keys.len() { Some(best) } else { None }
+}
+
+/// Whether `a` comes before `b` in byte order (which for UTF-8 is code point order).
+fn less(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+/// Whether two byte strings are equal.
+fn equal(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Writes the number `text[start..end]` (already checked by the JSON reader) as its exact decimal value in one
+/// spelling: the significant digits without leading or trailing zeros, then `e` and the power of ten when it is
+/// not 0. So `1`, `1.0`, `10e-1` and `0.1e1` all give `1`, and `100` gives `1e2`. Zero is `0`, whatever its
+/// sign. Gives false when the exponent has more than 15 digits.
+fn push_number(out: &mut Vec<u8>, text: &[u8], start: usize, end: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let stop = if end <= text.len() { end } else { text.len() };
+    let mut i = start;
+    let negative = i < stop && text[i] == b'-';
+    if negative {
+        i += 1;
+    }
+    // The significant digits (leading zeros skipped); `fraction` counts every digit after the point
+    let mut digits: Vec<u8> = Vec::new();
+    let mut fraction: u64 = 0;
+    let mut after_point = false;
+    while i < stop && (is_digit(text[i]) || text[i] == b'.') {
+        let b = text[i];
+        if b == b'.' {
+            after_point = true;
+        } else {
+            if digits.len() > 0 || b != b'0' {
+                digits.push(b);
+            }
+            if after_point {
+                fraction = fraction.saturating_add(1);
+            }
+        }
+        i += 1;
+    }
+    let mut exponent: u64 = 0;
+    let mut exponent_negative = false;
+    if i < stop && (text[i] == b'e' || text[i] == b'E') {
+        i += 1;
+        if i < stop && (text[i] == b'-' || text[i] == b'+') {
+            exponent_negative = text[i] == b'-';
+            i += 1;
+        }
+        let mut count: usize = 0;
+        while i < stop {
+            let b = text[i];
+            if b < b'0' || b > b'9' {
+                break;
+            }
+            count = count.saturating_add(1);
+            if count > 15 {
+                return false;
+            }
+            exponent = match exponent.checked_mul(10) {
+                Some(v) => v,
+                None => return false,
+            };
+            exponent = match exponent.checked_add((b - b'0') as u64) {
+                Some(v) => v,
+                None => return false,
+            };
+            i += 1;
+        }
+    }
+    // Trailing zeros move into the power of ten
+    let mut trailing: u64 = 0;
+    while digits.len() > 0 && digits[digits.len() - 1] == b'0' {
+        let _ = digits.pop();
+        trailing = trailing.saturating_add(1);
+    }
+    if digits.len() == 0 {
+        out.push(b'0');
+        return true;
+    }
+    if negative {
+        out.push(b'-');
+    }
+    for &d in digits.as_slice() {
+        out.push(d);
+    }
+    // The power: the exponent, plus the zeros moved, minus the digits after the point (no sum comes near 2^64:
+    // the exponent has at most 15 digits and the counts are at most the text's length)
+    let up = if exponent_negative { trailing } else { exponent.saturating_add(trailing) };
+    let down = if exponent_negative { exponent.saturating_add(fraction) } else { fraction };
+    if up > down {
+        out.push(b'e');
+        json::push_decimal(out, up - down);
+    } else if down > up {
+        out.push(b'e');
+        out.push(b'-');
+        json::push_decimal(out, down - up);
+    }
+    true
+}
+
+fn is_digit(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    b >= b'0' && b <= b'9'
+}
+
+/// Copies `text[start..end]`, as far as `text` reaches.
+fn push_span(out: &mut Vec<u8>, text: &[u8], start: usize, end: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = start;
+    while i < end && i < text.len() {
+        out.push(text[i]);
+        i += 1;
+    }
+}
+
+/// Copies all of `bytes`.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+// ---- messages ----
+
+/// Whether a byte continues a UTF-8 sequence (so a cut there would split a character).
+fn continues(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    b >= 0x80 && b < 0xC0
+}
+
+/// The text a tool output keeps: the placeholder when it is elided; its head and tail, cut on character
+/// boundaries, when it is longer than `cap`; otherwise all of it.
+fn kept_content(content: &[u8], elide: bool, cap: usize) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if elide {
+        push_bytes(&mut out, b"[tool output elided: ");
+        json::push_decimal(&mut out, content.len() as u64);
+        push_bytes(&mut out, b" bytes]");
+        return out;
+    }
+    if content.len() <= cap {
+        push_bytes(&mut out, content);
+        return out;
+    }
+    // The head ends at or before half the cap, the tail starts at or after the same distance from the end
+    let half = cap / 2;
+    let mut head = half;
+    while head > 0 && head < content.len() && continues(content[head]) {
+        head -= 1;
+    }
+    let mut tail = content.len() - half;
+    while tail < content.len() && continues(content[tail]) {
+        tail += 1;
+    }
+    if head > tail {
+        head = tail;
+    }
+    let (front, _) = content.split_at(head);
+    let (_, back) = content.split_at(tail);
+    push_bytes(&mut out, front);
+    push_bytes(&mut out, b"\n[... ");
+    json::push_decimal(&mut out, (tail - head) as u64);
+    push_bytes(&mut out, b" bytes cut ...]\n");
+    push_bytes(&mut out, back);
+    out
+}
+
+/// Writes message `k` canonically, with a tool output's content kept as `kept_content` gives it. Gives false when
+/// the message is not an object or has no canonical form.
+fn write_message(out: &mut Vec<u8>, text: &[u8], doc: &Doc, k: usize, elide: bool, cap: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if k >= nodes.len() || nodes[k].kind != NODE_OBJECT {
+        return false;
+    }
+    let role = json::member(doc, text, k, b"role");
+    let tool = role < nodes.len() && json::string_is(text, nodes[role], b"tool");
+    let (keys, kids) = member_keys(nodes, text, k);
+    out.push(b'{');
+    let mut written: usize = 0;
+    let mut last: usize = 0;
+    while written < keys.len() {
+        let Some(best) = next_key(keys.as_slice(), last, written == 0) else {
+            return false;
+        };
+        if best >= keys.len() || best >= kids.len() {
+            return false;
+        }
+        if written > 0 {
+            out.push(b',');
+        }
+        json::push_string(out, keys[best].as_slice());
+        out.push(b':');
+        let kid = kids[best];
+        if tool && equal(keys[best].as_slice(), b"content") && kid < nodes.len() && nodes[kid].kind == NODE_STRING {
+            let content = json::string(text, nodes[kid]);
+            let kept = kept_content(content.as_slice(), elide, cap);
+            json::push_string(out, kept.as_slice());
+        } else if !canonical(out, text, doc, kid, 1) {
+            return false;
+        }
+        last = best;
+        written += 1;
+    }
+    out.push(b'}');
+    true
+}
+
+/// The packed messages of array node `messages`: the new cutoff, whether the packed text is over the budget, and
+/// the packed text. Messages before the cutoff have their tool outputs elided (where that makes them shorter). The
+/// cutoff stays where the caller had it while the packed text fits the budget; past the budget it moves forward
+/// until the text fits the lower mark `low`, or to the end.
+fn pack(text: &[u8], doc: &Doc, messages: usize, budget: usize, low: usize, cap: usize, cutoff: usize)
+    -> Result<(usize, bool, Vec<u8>), u8>
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if messages >= nodes.len() || nodes[messages].kind != NODE_ARRAY {
+        return Err(NOT_REQUEST);
+    }
+    // Every message in full, and shortened when eliding makes it shorter (else the same bytes)
+    let mut full: Vec<Vec<u8>> = Vec::new();
+    let mut short: Vec<Vec<u8>> = Vec::new();
+    let mut child = nodes[messages].first;
+    while child < nodes.len() {
+        let mut f = Vec::new();
+        if !write_message(&mut f, text, doc, child, false, cap) {
+            return Err(NOT_CANONICAL);
+        }
+        let mut s = Vec::new();
+        if !write_message(&mut s, text, doc, child, true, cap) {
+            return Err(NOT_CANONICAL);
+        }
+        if s.len() >= f.len() {
+            s = copy_of(f.as_slice());
+        }
+        full.push(f);
+        short.push(s);
+        let next = nodes[child].next;
+        if next <= child {
+            break;
+        }
+        child = next;
+    }
+    let n = full.len();
+    // The packed length with the cutoff at `c`: brackets, commas, then each message in its form
+    let mut size: usize = 2;
+    let mut k: usize = 0;
+    while k < n && k < short.len() {
+        if k > 0 {
+            size = size.saturating_add(1);
+        }
+        let piece = if k < cutoff { short[k].len() } else { full[k].len() };
+        size = size.saturating_add(piece);
+        k = k.saturating_add(1);
+    }
+    let mut c = if cutoff < n { cutoff } else { n };
+    let mark = if low < budget { low } else { budget };
+    if size > budget {
+        while c < n && c < short.len() && size > mark {
+            size = size.saturating_sub(full[c].len().saturating_sub(short[c].len()));
+            c = c.saturating_add(1);
+        }
+    }
+    let mut out = Vec::new();
+    out.push(b'[');
+    let mut j: usize = 0;
+    while j < n && j < short.len() {
+        if j > 0 {
+            out.push(b',');
+        }
+        if j < c {
+            push_bytes(&mut out, short[j].as_slice());
+        } else {
+            push_bytes(&mut out, full[j].as_slice());
+        }
+        j = j.saturating_add(1);
+    }
+    out.push(b']');
+    let over = out.len() > budget;
+    Ok((c, over, out))
+}
+
+/// A copy of `bytes`.
+fn copy_of(bytes: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    push_bytes(&mut out, bytes);
+    out
+}
+
+// ---- the protocol ----
+
+/// The whole-number member `key` of object `object`, or `None`.
+fn number_member(doc: &Doc, text: &[u8], object: usize, key: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    let k = json::member(doc, text, object, key);
+    if k >= nodes.len() {
+        return None;
+    }
+    match json::unsigned(text, nodes[k]) {
+        Some(v) => Some(v as usize),
+        None => None,
+    }
+}
+
+/// The reply to one request.
+fn reply_to(request: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut reply = Vec::new();
+    let Some(doc) = json::parse(request) else {
+        reply.push(b'E');
+        reply.push(NOT_JSON);
+        return reply;
+    };
+    // Read once, so the document is taken apart field by field when it is dropped
+    if doc.nodes.len() == 0 || doc.nodes[0].kind != NODE_OBJECT {
+        reply.push(b'E');
+        reply.push(NOT_REQUEST);
+        return reply;
+    }
+    let budget = number_member(&doc, request, 0, b"budget");
+    let low = number_member(&doc, request, 0, b"low");
+    let cap = number_member(&doc, request, 0, b"cap");
+    let cutoff = number_member(&doc, request, 0, b"cutoff");
+    let messages = json::member(&doc, request, 0, b"messages");
+    let (Some(budget), Some(low), Some(cap), Some(cutoff)) = (budget, low, cap, cutoff) else {
+        reply.push(b'E');
+        reply.push(NOT_REQUEST);
+        return reply;
+    };
+    match pack(request, &doc, messages, budget, low, cap, cutoff) {
+        Ok((c, over, out)) => {
+            reply.push(b'P');
+            push_u64(&mut reply, c as u64);
+            push_u64(&mut reply, if over { 1 } else { 0 });
+            push_u64(&mut reply, out.len() as u64);
+            push_bytes(&mut reply, out.as_slice());
+        }
+        Err(reason) => {
+            reply.push(b'E');
+            reply.push(reason);
+        }
+    }
+    reply
+}
+
+/// Appends `n` as 8 bytes, least significant first.
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k = k.saturating_add(1);
+    }
+}
+
+/// The 8-byte little-endian length at the front of `bytes`, or `None` when it does not fit in memory.
+fn read_length(bytes: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if bytes.len() < 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value as usize)
+}
+
+/// All of standard input.
+#[unconfined]
+#[partial]
+fn read_all() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(INPUT, &mut buffer)?;
+        if count == 0 {
+            return Ok(request);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            request.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let input = match read_all() {
+        Ok(bytes) => bytes,
+        Err(_) => return 2,
+    };
+    let mut rest = input.as_slice();
+    while rest.len() > 0 {
+        if rest.len() < 8 {
+            if write_all(&[b'B']).is_err() {
+                return 2;
+            }
+            return 1;
+        }
+        let (header, body) = rest.split_at(8);
+        let Some(len) = read_length(header) else {
+            return 1;
+        };
+        if len > body.len() {
+            if write_all(&[b'B']).is_err() {
+                return 2;
+            }
+            return 1;
+        }
+        let (record, body) = body.split_at(len);
+        let reply = reply_to(record);
+        if write_all(reply.as_slice()).is_err() {
+            return 2;
+        }
+        rest = body;
+    }
+    0
+}

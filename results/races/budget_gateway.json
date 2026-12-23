@@ -1,0 +1,70 @@
+{
+ "caps": [
+  60000,
+  10000,
+  10000,
+  10000,
+  10000,
+  10000,
+  10000,
+  10000,
+  10000,
+  35000,
+  35000
+ ],
+ "agents": 200,
+ "calls_each": 40,
+ "rounds": 10,
+ "ours": {
+  "granted": 28415,
+  "refused": 51585,
+  "rounds_with_any_budget_over": 0,
+  "whole_cap_over_by_round": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "whole_cap_over_max_share": 0.0,
+  "whole_cap_over_mean_share": 0.0,
+  "budgets_over_all_rounds": 0,
+  "money_over_all_budgets": 0,
+  "spent_whole_mean_share": 0.9999,
+  "still_reserved_at_end": 0,
+  "questions": 108415,
+  "question_p50_ms": 0.113,
+  "question_p99_ms": 5.23
+ },
+ "check_then_add": {
+  "granted": 29067,
+  "refused": 50933,
+  "rounds_with_any_budget_over": 10,
+  "whole_cap_over_by_round": [
+   3559,
+   3783,
+   3904,
+   3678,
+   4258,
+   3324,
+   4052,
+   3888,
+   3769,
+   3826
+  ],
+  "whole_cap_over_max_share": 0.071,
+  "whole_cap_over_mean_share": 0.0634,
+  "budgets_over_all_rounds": 10,
+  "money_over_all_budgets": 38041,
+  "spent_whole_mean_share": 1.0634,
+  "still_reserved_at_end": 0,
+  "questions": 109067,
+  "question_p50_ms": 4.216,
+  "question_p99_ms": 35.348
+ }
+}

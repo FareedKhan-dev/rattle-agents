@@ -1,0 +1,114 @@
+//! A test program for the JSON crate's documents, not one of the eighteen services. For each text it is given, it
+//! writes one line: the text's compact form from `json::push_value`, or `X` when the text is not JSON.
+//! `bench/json/json_bench.py` compares the lines with Python's own parser.
+//!
+//! Requests are 8-byte little-endian lengths, each followed by a text. A malformed tail ends the run with exit 1.
+
+#![targets("x86_64-linux")]
+
+use std::io::{self, Errno};
+use json::{parse, push_value};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// The line for one text.
+#[total]
+fn line_for(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    match parse(text) {
+        Some(doc) => push_value(&mut out, text, &doc, 0, 0),
+        None => out.push(b'X'),
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Reads an 8-byte little-endian length.
+#[total]
+fn read_length(bytes: &[u8]) -> Option<usize> {
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value as usize)
+}
+
+/// Reads all of standard input.
+fn read_all() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(INPUT, &mut buffer)?;
+        if count == 0 {
+            return Ok(request);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            request.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let input = match read_all() {
+        Ok(bytes) => bytes,
+        Err(_) => return 2,
+    };
+    let mut rest = input.as_slice();
+    let mut out: Vec<u8> = Vec::new();
+    let mut status: u8 = 0;
+    while rest.len() > 0 {
+        if rest.len() < 8 {
+            status = 1;
+            break;
+        }
+        let (header, body) = rest.split_at(8);
+        let len = match read_length(header) {
+            Some(n) => n,
+            None => {
+                status = 1;
+                break;
+            }
+        };
+        if len > body.len() {
+            status = 1;
+            break;
+        }
+        let (text, body) = body.split_at(len);
+        let line = line_for(text);
+        for &b in line.as_slice() {
+            out.push(b);
+        }
+        rest = body;
+    }
+    if write_all(out.as_slice()).is_err() {
+        return 2;
+    }
+    status
+}

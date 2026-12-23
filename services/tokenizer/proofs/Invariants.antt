@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.tokenizer.crate.given use
+    answer_ready-given, append_reply-given, ids_of-given, main-given, push_ids_from-given, push_u32-given,
+    push_u64-given, read_tables-given, read_u64-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+abbrev pub push_u32 {𝓁} : push_u32-given {𝓁, _}
+push_u32 = record {
+  loop-k = λ now. now.k ≤ 4;
+  loop-k-measure = λ now. 4 - now.k;
+}
+
+abbrev pub push_ids_from {𝓁} : push_ids_from-given {𝓁, _}
+push_ids_from = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.ids - now.j;
+}
+
+abbrev pub read_u64 {𝓁} : read_u64-given {𝓁, _}
+read_u64 = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub ids_of {𝓁} : ids_of-given {𝓁, _}
+ids_of = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.body - now.at;
+}
+
+-- The kept ids are a common start of the old and the new ids.
+abbrev pub append_reply {𝓁} : append_reply-given {𝓁, _}
+append_reply = record {
+  loop-keep = λ now. ⊤;
+  loop-keep-measure = λ now. length now.ids - now.keep;
+  loop-id = λ now. ⊤;
+}
+
+-- Each answered request moves past its 8-byte length and its body.
+abbrev pub answer_ready {𝓁} : answer_ready-given {𝓁, _}
+answer_ready = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.pending - now.at;
+}
+
+abbrev pub read_tables {𝓁} : read_tables-given {𝓁, _}
+read_tables = record {
+  loop-count = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-buffer = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}
