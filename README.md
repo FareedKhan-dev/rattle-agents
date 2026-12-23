@@ -519,7 +519,7 @@ Agents that work together have to hear each other, also when one of them is slow
 | The races come out the same | `python3 scripts/race.py setup` then `python3 scripts/race.py run` | Ubuntu and sudo, best on a spare machine. `setup` installs system packages and changes two system settings |
 | Rattle's compiler against rustc on the same source | `python3 scripts/race.py setup tokenizer html_extractor` then `scripts/compare_with_rustc.sh` | rustup |
 
-The first three run on GitHub at every push, and the proofs run whenever a program changes. This is what the last proof run printed on a machine with 2 processors, where the first build also checks Rattle's own library:
+The first three run on GitHub at every push, and the proofs run whenever a program changes. This is what one of those proof runs printed on a machine with 2 processors, where the first build also checks Rattle's own library:
 
 ```text
 service              seconds  result
