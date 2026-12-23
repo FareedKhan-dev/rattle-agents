@@ -1,0 +1,83 @@
+name: proofs
+
+# Rattle checks every proof again and builds the eighteen programs. Each one must come out byte for byte as the program
+# in rattle_agents/bin, which is the one that was raced. Then 72 small edits are planted one at a time: each bug must
+# break its proof at the place it names, and each harmless edit must still prove.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "services/**"
+      - "crates/**"
+      - "MODULE.bazel"
+      - ".bazelrc"
+      - ".bazelversion"
+      - "scripts/get_rattle.sh"
+      - "scripts/prove.sh"
+      - "scripts/planted_bugs.py"
+      - ".github/workflows/proofs.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Make room
+        run: |
+          # The largest proof in Rattle's library needs about 8 GB of memory, which is all that a small runner has
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 12G /swap-for-proofs
+          sudo chmod 600 /swap-for-proofs
+          sudo mkswap /swap-for-proofs > /dev/null
+          sudo swapon /swap-for-proofs
+          nproc && free -g && df -h /
+
+      - name: Get Rattle
+        run: scripts/get_rattle.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Check every proof and compare the programs
+        run: scripts/prove.sh | tee work/proofs.txt
+
+      - name: Plant the bugs
+        if: success() || failure()
+        run: python3 scripts/planted_bugs.py | tee work/planted_bugs.txt
+
+      - name: Plant the bugs of the shared tokenizer crate
+        if: success() || failure()
+        run: python3 scripts/planted_bugs.py --crates | tee -a work/planted_bugs.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            cat work/proofs.txt work/planted_bugs.txt 2> /dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proofs
+          path: |
+            work/proofs.txt
+            work/planted_bugs.txt
+            work/proofs/
+            work/planted_bugs/
