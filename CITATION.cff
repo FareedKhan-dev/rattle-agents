@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "Rattle Agents: Eighteen Parts of an AI Agent Stack with Promises Proved Before the Build"
+type: software
+authors:
+  - family-names: Khan
+    given-names: Fareed
+version: 1.0.0
+date-released: 2026-12-23
+license: MIT
+repository-code: "https://github.com/FareedKhan-dev/rattle-agents"
+keywords:
+  - ai agents
+  - formal verification
+  - rattle
+  - llm serving
+  - tool calling
