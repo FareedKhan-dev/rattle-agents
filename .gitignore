@@ -1,0 +1,14 @@
+# downloads, Rattle's checkout, LazyFS, race outputs
+work/
+
+# Bazel
+bazel-*
+MODULE.bazel.lock
+
+# Python
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/

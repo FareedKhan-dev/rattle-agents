@@ -1,0 +1,14 @@
+* text=auto eol=lf
+
+# close enough to Rust for GitHub to highlight
+*.rt linguist-language=Rust
+
+# exact bytes: hashes are recorded for these
+rattle_agents/bin/* binary
+rattle_agents/bin/SHA256SUMS -binary text eol=lf
+rattle_agents/tables/*.bin binary
+predictions/*.md -text
+predictions/*.sha256 -text
+
+*.gif binary
+*.png binary
