@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The message bus: a channel's message count always equals the length of its log, whatever the workers do.
+# `bazel build //services/message_bus` succeeds only when every proof checks.
+rattle_binary(
+    name = "message_bus",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.checkpoint_store.crate.given use store-given
+from Rattle.checkpoint_store.specs use AreEnds, Storing
+from Rattle.std.specs.Lemmas.Fs use ghost_for
+from std.Path use ◌≡◌
+
+-- The copy loop keeps the input as session 1 and the file as session 2, as Rattle's `save` does across its
+-- `copy`, and the input stays in this call's run; the sync and the rename after the loop need that the file is
+-- still session 2, in the run where the rename is checked.
+abbrev pub store {𝓁} : store-given {𝓁, _}
+store = record {
+  StdinSession-ghosts = record { allows = ghost_for Storing };
+  File-ghosts = record { allows = ghost_for Storing };
+  loop-count = λ now. AreEnds now.from now.to.session × (now.from.run ≡ now.this-call.ends);
+}

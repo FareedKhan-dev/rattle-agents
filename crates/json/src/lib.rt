@@ -1,0 +1,1216 @@
+//! A strict JSON reader that takes one byte at a time, shared by six of the services.
+//!
+//! What the verdict claims: every function here is total, so it does no IO, never panics and always
+//! ends. The reader accepts exactly the texts of RFC 8259 whose strings are valid Unicode: UTF-8 with no overlong
+//! forms, no surrogates and nothing past U+10FFFF, and `\u` escapes whose surrogates come in pairs. Containers nest
+//! at most `MAX_DEPTH` deep. Duplicate keys and noncharacters are allowed, as RFC 8259 allows them.
+//!
+//! How it is used: feed each byte to `step` and read the flags it returns. The reader's state depends only on the
+//! bytes it has seen, so feeding a text in pieces gives the same flags as feeding it whole. The stream parser
+//! relies on this to act on a tool call as soon as its last brace arrives, before the message ends.
+//!
+//! For a whole text, `parse` drives the reader and keeps every value as a `Node` (its kind, where its text is, and
+//! links to its container, key, first value and next sibling), and `member`, `element`, `string` and `unsigned`
+//! read them. `push_string`, `push_decimal` and `push_value` write JSON, and `is_utf8` says whether bytes may
+//! go into a JSON string.
+
+#![total]
+
+/// The deepest nesting accepted.
+pub const MAX_DEPTH: usize = 64;
+
+// What `step` reports, as bits of one byte.
+
+/// A string, number or literal starts at this byte.
+pub const START: u8 = 1;
+/// A number ended just before this byte, and this byte was then read as what follows the number.
+pub const END_BEFORE: u8 = 2;
+/// A string or literal ended with this byte.
+pub const END_WITH: u8 = 4;
+/// An array or object opened at this byte.
+pub const OPEN: u8 = 8;
+/// An array or object closed at this byte.
+pub const CLOSE: u8 = 16;
+/// The value of the whole text is complete.
+pub const TOP: u8 = 32;
+/// The string that ended with this byte was an object key.
+pub const KEY: u8 = 64;
+/// The text is not JSON, from this byte on.
+pub const ERROR: u8 = 128;
+
+// The reader's modes.
+const VALUE: u8 = 0;
+const ARRAY_FIRST: u8 = 1;
+const OBJECT_FIRST: u8 = 2;
+const KEY_NEXT: u8 = 3;
+const COLON: u8 = 4;
+const AFTER: u8 = 5;
+const STRING: u8 = 6;
+const ESCAPE: u8 = 7;
+const HEX: u8 = 8;
+const LOW_BACKSLASH: u8 = 9;
+const LOW_U: u8 = 10;
+const UTF8: u8 = 11;
+const MINUS: u8 = 12;
+const ZERO: u8 = 13;
+const INTEGER: u8 = 14;
+const POINT: u8 = 15;
+const FRACTION: u8 = 16;
+const EXPONENT: u8 = 17;
+const EXPONENT_SIGN: u8 = 18;
+const EXPONENT_DIGITS: u8 = 19;
+const LITERAL: u8 = 20;
+const END: u8 = 21;
+const FAILED: u8 = 22;
+
+// The kinds of open container.
+const NONE: u8 = 0;
+const ARRAY: u8 = 1;
+const OBJECT: u8 = 2;
+
+// The three literals.
+const TRUE: u8 = 0;
+const FALSE: u8 = 1;
+const NULL: u8 = 2;
+
+/// The reader's whole state. It holds no heap memory: the open containers fit in a fixed array, since no more
+/// than `MAX_DEPTH` are ever open.
+#[derive(Clone, Copy)]
+pub struct Reader {
+    /// The open containers, outermost first: the first `depth` entries
+    stack: [u8; 64],
+    depth: usize,
+    /// What the next byte may be
+    mode: u8,
+    /// Whether the string being read is an object key
+    in_key: bool,
+    /// In `LITERAL`, which literal is being read
+    literal: u8,
+    /// Bytes read of a literal, hex digits read of an escape, or continuation bytes still needed
+    count: u8,
+    /// The `\u` escape read so far
+    unit: u32,
+    /// Whether the `\u` escape being read must be a low surrogate
+    want_low: bool,
+    /// The least and the most the next continuation byte of a UTF-8 sequence may be
+    least: u8,
+    most: u8,
+    ghost bounded: { depth ≤ 64 },
+}
+
+impl Reader {
+    /// A reader at the start of a text.
+    pub fn new() -> Reader
+        spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        Reader {
+            stack: [NONE; 64],
+            depth: 0,
+            mode: VALUE,
+            in_key: false,
+            literal: TRUE,
+            count: 0,
+            unit: 0,
+            want_low: false,
+            least: 0x80,
+            most: 0xBF,
+        }
+    }
+
+    /// Whether the bytes so far are one whole JSON value with whitespace around it. A number at the top ends only
+    /// here, since a following digit could still have belonged to it.
+    pub fn complete(&self) -> bool
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.mode == END {
+            return true;
+        }
+        let number_can_end = self.mode == ZERO
+            || self.mode == INTEGER
+            || self.mode == FRACTION
+            || self.mode == EXPONENT_DIGITS;
+        number_can_end && self.depth == 0
+    }
+
+    /// How many containers are open now.
+    pub fn depth(&self) -> usize
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.depth
+    }
+
+    /// Whether a byte has ruled the text out.
+    pub fn failed(&self) -> bool
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.mode == FAILED
+    }
+
+    /// Reads one byte and reports what it did, as the bits above.
+    pub fn step(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mode = self.mode;
+        if mode == VALUE {
+            if is_space(b) {
+                return 0;
+            }
+            return self.start_value(b);
+        }
+        if mode == ARRAY_FIRST {
+            if is_space(b) {
+                return 0;
+            }
+            if b == b']' {
+                return self.close();
+            }
+            return self.start_value(b);
+        }
+        if mode == OBJECT_FIRST {
+            if is_space(b) {
+                return 0;
+            }
+            if b == b'}' {
+                return self.close();
+            }
+            if b == b'"' {
+                return self.start_string(true);
+            }
+            return self.fail();
+        }
+        if mode == KEY_NEXT {
+            if is_space(b) {
+                return 0;
+            }
+            if b == b'"' {
+                return self.start_string(true);
+            }
+            return self.fail();
+        }
+        if mode == COLON {
+            if is_space(b) {
+                return 0;
+            }
+            if b == b':' {
+                self.mode = VALUE;
+                return 0;
+            }
+            return self.fail();
+        }
+        if mode == AFTER || mode == END {
+            return self.after(b);
+        }
+        if mode == STRING {
+            return self.string_byte(b);
+        }
+        if mode == ESCAPE {
+            return self.escape(b);
+        }
+        if mode == HEX {
+            return self.hex_digit(b);
+        }
+        if mode == LOW_BACKSLASH {
+            if b == b'\\' {
+                self.mode = LOW_U;
+                return 0;
+            }
+            return self.fail();
+        }
+        if mode == LOW_U {
+            if b == b'u' {
+                return self.start_escape(true);
+            }
+            return self.fail();
+        }
+        if mode == UTF8 {
+            return self.continuation(b);
+        }
+        if mode == LITERAL {
+            return self.literal_byte(b);
+        }
+        if mode == FAILED {
+            return ERROR;
+        }
+        self.number_byte(b)
+    }
+
+    /// The first byte of a value.
+    fn start_value(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match b {
+            b'"' => self.start_string(false),
+            b'[' => self.open(ARRAY, ARRAY_FIRST),
+            b'{' => self.open(OBJECT, OBJECT_FIRST),
+            b'-' => {
+                self.mode = MINUS;
+                START
+            }
+            b'0' => {
+                self.mode = ZERO;
+                START
+            }
+            b'1'..=b'9' => {
+                self.mode = INTEGER;
+                START
+            }
+            b't' => self.start_literal(TRUE),
+            b'f' => self.start_literal(FALSE),
+            b'n' => self.start_literal(NULL),
+            _ => self.fail(),
+        }
+    }
+
+    /// An array or object opens, unless that would pass `MAX_DEPTH`.
+    fn open(&mut self, kind: u8, next: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.depth >= MAX_DEPTH {
+            return self.fail();
+        }
+        self.stack[self.depth] = kind;
+        self.depth += 1;
+        self.mode = next;
+        OPEN
+    }
+
+    /// The innermost container closes, and is then a finished value.
+    fn close(&mut self) -> u8
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.depth > 0 {
+            self.depth -= 1;
+        }
+        CLOSE | self.value_done()
+    }
+
+    /// The kind of the innermost open container.
+    fn top(&self) -> u8
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.depth == 0 { NONE } else { self.stack[self.depth - 1] }
+    }
+
+    /// A value ended: inside a container a comma or the closer comes next, and at the top only whitespace.
+    fn value_done(&mut self) -> u8
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.depth == 0 {
+            self.mode = END;
+            return TOP;
+        }
+        self.mode = AFTER;
+        0
+    }
+
+    /// After a value: whitespace, then a comma or the closer of the innermost container.
+    fn after(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if is_space(b) {
+            return 0;
+        }
+        if self.mode == END {
+            return self.fail();
+        }
+        let top = self.top();
+        if b == b',' {
+            if top == ARRAY {
+                self.mode = VALUE;
+                return 0;
+            }
+            if top == OBJECT {
+                self.mode = KEY_NEXT;
+                return 0;
+            }
+            return self.fail();
+        }
+        if (b == b']' && top == ARRAY) || (b == b'}' && top == OBJECT) {
+            return self.close();
+        }
+        self.fail()
+    }
+
+    /// A string opens; keys and values differ only in what follows them.
+    fn start_string(&mut self, key: bool) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.mode = STRING;
+        self.in_key = key;
+        START
+    }
+
+    /// One byte inside a string.
+    fn string_byte(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match b {
+            b'"' => {
+                if self.in_key {
+                    self.mode = COLON;
+                    return END_WITH | KEY;
+                }
+                END_WITH | self.value_done()
+            }
+            b'\\' => {
+                self.mode = ESCAPE;
+                0
+            }
+            0x00..=0x1F => self.fail(),
+            0x20..=0x7F => 0,
+            0xC2..=0xDF => self.lead(1, 0x80, 0xBF),
+            0xE0 => self.lead(2, 0xA0, 0xBF),
+            0xED => self.lead(2, 0x80, 0x9F),
+            0xE1..=0xEF => self.lead(2, 0x80, 0xBF),
+            0xF0 => self.lead(3, 0x90, 0xBF),
+            0xF4 => self.lead(3, 0x80, 0x8F),
+            0xF1..=0xF3 => self.lead(3, 0x80, 0xBF),
+            _ => self.fail(),
+        }
+    }
+
+    /// The first byte of a UTF-8 sequence: `more` continuation bytes follow, the first between `least` and `most`.
+    /// These bounds rule out overlong forms, surrogates and code points past U+10FFFF.
+    fn lead(&mut self, more: u8, least: u8, most: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.mode = UTF8;
+        self.count = more;
+        self.least = least;
+        self.most = most;
+        0
+    }
+
+    /// A continuation byte of a UTF-8 sequence.
+    fn continuation(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if b < self.least || b > self.most || self.count == 0 {
+            return self.fail();
+        }
+        self.count -= 1;
+        self.least = 0x80;
+        self.most = 0xBF;
+        if self.count == 0 {
+            self.mode = STRING;
+        }
+        0
+    }
+
+    /// The byte after a backslash.
+    fn escape(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match b {
+            b'u' => self.start_escape(false),
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                self.mode = STRING;
+                0
+            }
+            _ => self.fail(),
+        }
+    }
+
+    /// Four hex digits come next; with `low`, they must name a low surrogate.
+    fn start_escape(&mut self, low: bool) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.mode = HEX;
+        self.count = 0;
+        self.unit = 0;
+        self.want_low = low;
+        0
+    }
+
+    /// One hex digit of a `\u` escape. After the fourth, a high surrogate must be followed by a low one, and a
+    /// low surrogate may only follow a high one.
+    fn hex_digit(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let value = hex_value(b);
+        if value > 15 {
+            return self.fail();
+        }
+        self.unit = (self.unit << 4) | (value as u32);
+        if self.count < 3 {
+            self.count += 1;
+            return 0;
+        }
+        let unit = self.unit;
+        let high = unit >= 0xD800 && unit <= 0xDBFF;
+        let low = unit >= 0xDC00 && unit <= 0xDFFF;
+        if self.want_low {
+            if !low {
+                return self.fail();
+            }
+            self.want_low = false;
+            self.mode = STRING;
+            return 0;
+        }
+        if high {
+            self.mode = LOW_BACKSLASH;
+            return 0;
+        }
+        if low {
+            return self.fail();
+        }
+        self.mode = STRING;
+        0
+    }
+
+    /// `true`, `false` or `null` starts; its first byte has been read.
+    fn start_literal(&mut self, which: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.mode = LITERAL;
+        self.literal = which;
+        self.count = 1;
+        START
+    }
+
+    /// One more byte of a literal.
+    fn literal_byte(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let expected = literal_at(self.literal, self.count);
+        if expected == 0 || b != expected || self.count >= 5 {
+            return self.fail();
+        }
+        self.count += 1;
+        if literal_at(self.literal, self.count) == 0 {
+            return END_WITH | self.value_done();
+        }
+        0
+    }
+
+    /// One byte while a number is being read.
+    fn number_byte(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mode = self.mode;
+        let digit = is_digit(b);
+        let exponent = b == b'e' || b == b'E';
+        if mode == MINUS {
+            if b == b'0' {
+                self.mode = ZERO;
+                return 0;
+            }
+            if digit {
+                self.mode = INTEGER;
+                return 0;
+            }
+            return self.fail();
+        }
+        if mode == ZERO {
+            if b == b'.' {
+                self.mode = POINT;
+                return 0;
+            }
+            if exponent {
+                self.mode = EXPONENT;
+                return 0;
+            }
+            if digit {
+                return self.fail();
+            }
+            return self.end_number(b);
+        }
+        if mode == INTEGER {
+            if digit {
+                return 0;
+            }
+            if b == b'.' {
+                self.mode = POINT;
+                return 0;
+            }
+            if exponent {
+                self.mode = EXPONENT;
+                return 0;
+            }
+            return self.end_number(b);
+        }
+        if mode == POINT {
+            if digit {
+                self.mode = FRACTION;
+                return 0;
+            }
+            return self.fail();
+        }
+        if mode == FRACTION {
+            if digit {
+                return 0;
+            }
+            if exponent {
+                self.mode = EXPONENT;
+                return 0;
+            }
+            return self.end_number(b);
+        }
+        if mode == EXPONENT {
+            if b == b'+' || b == b'-' {
+                self.mode = EXPONENT_SIGN;
+                return 0;
+            }
+            if digit {
+                self.mode = EXPONENT_DIGITS;
+                return 0;
+            }
+            return self.fail();
+        }
+        if mode == EXPONENT_SIGN {
+            if digit {
+                self.mode = EXPONENT_DIGITS;
+                return 0;
+            }
+            return self.fail();
+        }
+        if mode == EXPONENT_DIGITS {
+            if digit {
+                return 0;
+            }
+            return self.end_number(b);
+        }
+        self.fail()
+    }
+
+    /// A number ended before `b`, and `b` is read as what follows a value.
+    fn end_number(&mut self, b: u8) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let done = self.value_done();
+        let next = self.after(b);
+        END_BEFORE | done | next
+    }
+
+    /// The text is not JSON; every later byte reports `ERROR` too.
+    fn fail(&mut self) -> u8
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.mode = FAILED;
+        ERROR
+    }
+}
+
+/// Whether `text` is one JSON value: `Ok`, or the offset of the first byte that rules it out (the text's length
+/// when it ends too early).
+pub fn validate(text: &[u8]) -> Result<(), usize>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut reader = Reader::new();
+    let mut at: usize = 0;
+    while at < text.len() {
+        if (reader.step(text[at]) & ERROR) != 0 {
+            return Err(at);
+        }
+        at += 1;
+    }
+    if reader.complete() {
+        Ok(())
+    } else {
+        Err(text.len())
+    }
+}
+
+/// JSON's four whitespace bytes.
+fn is_space(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+fn is_digit(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    b >= b'0' && b <= b'9'
+}
+
+/// The value of a hex digit, or 16 for any other byte.
+fn hex_value(b: u8) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 16,
+    }
+}
+
+/// Byte `i` of a literal, or 0 past its end.
+fn literal_at(which: u8, i: u8) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if which == TRUE {
+        return match i {
+            0 => b't',
+            1 => b'r',
+            2 => b'u',
+            3 => b'e',
+            _ => 0,
+        };
+    }
+    if which == FALSE {
+        return match i {
+            0 => b'f',
+            1 => b'a',
+            2 => b'l',
+            3 => b's',
+            4 => b'e',
+            _ => 0,
+        };
+    }
+    match i {
+        0 => b'n',
+        1 => b'u',
+        2 => b'l',
+        3 => b'l',
+        _ => 0,
+    }
+}
+
+// ---- documents: the values of a whole text ----
+
+/// What a node is.
+pub const NODE_NULL: u8 = 1;
+pub const NODE_FALSE: u8 = 2;
+pub const NODE_TRUE: u8 = 3;
+pub const NODE_NUMBER: u8 = 4;
+pub const NODE_STRING: u8 = 5;
+/// A string that names an object member. It is not one of the object's values.
+pub const NODE_KEY: u8 = 6;
+pub const NODE_ARRAY: u8 = 7;
+pub const NODE_OBJECT: u8 = 8;
+
+/// A parent, key, child or sibling that isn't there.
+pub const NO_NODE: usize = usize::MAX;
+
+/// One value of a document, or one object key.
+#[derive(Clone, Copy)]
+pub struct Node {
+    /// One of the `NODE_` kinds
+    pub kind: u8,
+    /// Where its text starts, and one past where it ends (a string's quotes included)
+    pub start: usize,
+    pub end: usize,
+    /// The array or object it is in, or `NO_NODE` for the top value
+    pub parent: usize,
+    /// For a value in an object, its key; otherwise `NO_NODE`
+    pub key: usize,
+    /// For an array or object, its first value; otherwise `NO_NODE`
+    pub first: usize,
+    /// The next value in the same array or object, or `NO_NODE`
+    pub next: usize,
+}
+
+/// A whole text's nodes, in the order their text starts, so node 0 is the top value. A container's values and
+/// its later siblings come after it, so `first` and `next` always point forward.
+#[derive(Drop)]
+pub struct Doc {
+    pub nodes: Vec<Node>,
+}
+
+/// An array or object still open while parsing.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// The container's node
+    node: usize,
+    /// Its last value so far, or `NO_NODE`
+    last: usize,
+    /// In an object, a key read whose value has not started yet, or `NO_NODE`
+    key: usize,
+}
+
+/// Parses a whole text, or gives `None` when it is not one JSON value (the texts `validate` refuses).
+pub fn parse(text: &[u8]) -> Option<Doc>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut reader = Reader::new();
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    // The string, number or literal being read, or NO_NODE
+    let mut open: usize = NO_NODE;
+    let mut at: usize = 0;
+    while at < text.len() {
+        let b = text[at];
+        let flags = reader.step(b);
+        if (flags & ERROR) != 0 {
+            return None;
+        }
+        // A number ends before the byte that shows it has ended
+        if (flags & END_BEFORE) != 0 {
+            set_end(&mut nodes, open, at);
+            open = NO_NODE;
+        }
+        if (flags & (START | OPEN)) != 0 {
+            let index = nodes.len();
+            let opens = (flags & OPEN) != 0;
+            start_node(&mut nodes, &mut frames, index, b, opens, at);
+            if opens {
+                frames.push(Frame { node: index, last: NO_NODE, key: NO_NODE });
+            } else {
+                open = index;
+            }
+        }
+        if (flags & END_WITH) != 0 {
+            set_end(&mut nodes, open, at + 1);
+            open = NO_NODE;
+        }
+        if (flags & CLOSE) != 0 {
+            match frames.pop() {
+                Some(frame) => set_end(&mut nodes, frame.node, at + 1),
+                None => {}
+            }
+        }
+        at += 1;
+    }
+    if !reader.complete() {
+        return None;
+    }
+    // A number at the top ends with the text
+    set_end(&mut nodes, open, text.len());
+    Some(Doc { nodes })
+}
+
+/// Adds node `index`, which starts at `at` with byte `b`, and links it into the container it is in.
+fn start_node(nodes: &mut Vec<Node>, frames: &mut Vec<Frame>, index: usize, b: u8, opens: bool, at: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut node = Node {
+        kind: kind_of(b, opens),
+        start: at,
+        end: at,
+        parent: NO_NODE,
+        key: NO_NODE,
+        first: NO_NODE,
+        next: NO_NODE,
+    };
+    let depth = frames.len();
+    if depth > 0 {
+        let mut frame = frames[depth - 1];
+        node.parent = frame.node;
+        let in_object = frame.node < nodes.len() && nodes[frame.node].kind == NODE_OBJECT;
+        if in_object && frame.key == NO_NODE {
+            // A key: it names the next value
+            node.kind = NODE_KEY;
+            frame.key = index;
+        } else {
+            node.key = frame.key;
+            frame.key = NO_NODE;
+            if frame.last == NO_NODE {
+                set_first(nodes, frame.node, index);
+            } else {
+                set_next(nodes, frame.last, index);
+            }
+            frame.last = index;
+        }
+        frames[depth - 1] = frame;
+    }
+    nodes.push(node);
+}
+
+/// The kind of the value that starts with byte `b`.
+fn kind_of(b: u8, opens: bool) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if opens {
+        return if b == b'{' { NODE_OBJECT } else { NODE_ARRAY };
+    }
+    match b {
+        b'"' => NODE_STRING,
+        b't' => NODE_TRUE,
+        b'f' => NODE_FALSE,
+        b'n' => NODE_NULL,
+        _ => NODE_NUMBER,
+    }
+}
+
+fn set_end(nodes: &mut Vec<Node>, k: usize, end: usize)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if k < nodes.len() {
+        nodes[k].end = end;
+    }
+}
+
+fn set_first(nodes: &mut Vec<Node>, k: usize, value: usize)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if k < nodes.len() {
+        nodes[k].first = value;
+    }
+}
+
+fn set_next(nodes: &mut Vec<Node>, k: usize, value: usize)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if k < nodes.len() {
+        nodes[k].next = value;
+    }
+}
+
+/// The value that `key` names in object `object`: its first member whose key decodes to `key`, or `NO_NODE`.
+pub fn member(doc: &Doc, text: &[u8], object: usize, key: &[u8]) -> usize
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if object >= nodes.len() || nodes[object].kind != NODE_OBJECT {
+        return NO_NODE;
+    }
+    let mut child = nodes[object].first;
+    while child < nodes.len() {
+        let value = nodes[child];
+        if value.key < nodes.len() && string_is(text, nodes[value.key], key) {
+            return child;
+        }
+        // Siblings come later in the list; a link that doesn't is not followed
+        if value.next <= child {
+            return NO_NODE;
+        }
+        child = value.next;
+    }
+    NO_NODE
+}
+
+/// Value number `k` (from 0) of array `array`, or `NO_NODE`.
+pub fn element(doc: &Doc, array: usize, k: usize) -> usize
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if array >= nodes.len() || nodes[array].kind != NODE_ARRAY {
+        return NO_NODE;
+    }
+    let mut child = nodes[array].first;
+    let mut passed: usize = 0;
+    while child < nodes.len() {
+        if passed == k {
+            return child;
+        }
+        let next = nodes[child].next;
+        if next <= child {
+            return NO_NODE;
+        }
+        child = next;
+        passed += 1;
+    }
+    NO_NODE
+}
+
+/// Whether string or key node `n` decodes to exactly `want`.
+pub fn string_is(text: &[u8], n: Node, want: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let decoded = string(text, n);
+    same(decoded.as_slice(), want)
+}
+
+/// Whether two byte strings are equal.
+fn same(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The bytes a string or key node stands for, with its escapes decoded to UTF-8. Any other node gives nothing.
+pub fn string(text: &[u8], n: Node) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if n.kind != NODE_STRING && n.kind != NODE_KEY {
+        return out;
+    }
+    // The bytes between the quotes
+    let end = if n.end <= text.len() { n.end } else { text.len() };
+    let stop = if end > 0 { end - 1 } else { 0 };
+    let mut i = n.start.saturating_add(1);
+    while i < stop {
+        let b = text[i];
+        if b != b'\\' {
+            out.push(b);
+            i += 1;
+        } else {
+            let e = byte_at(text, i + 1);
+            if e == b'u' {
+                let unit = hex4(text, i.saturating_add(2));
+                i = i.saturating_add(6);
+                let mut point = unit;
+                // A high surrogate and the low one after it make one code point
+                if unit >= 0xD800 && unit < 0xDC00 && byte_at(text, i) == b'\\' && byte_at(text, i.saturating_add(1)) == b'u' {
+                    let low = hex4(text, i.saturating_add(2));
+                    if low >= 0xDC00 && low < 0xE000 {
+                        point = 0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00);
+                        i = i.saturating_add(6);
+                    }
+                }
+                push_utf8(&mut out, point);
+            } else {
+                out.push(unescaped(e));
+                i = i.saturating_add(2);
+            }
+        }
+    }
+    out
+}
+
+/// The byte that a one-letter escape stands for (the letter itself for `"`, `\` and `/`).
+fn unescaped(e: u8) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match e {
+        b'b' => 8,
+        b'f' => 12,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        _ => e,
+    }
+}
+
+/// The four hex digits at `j`, or 0x110000 when one is not a hex digit.
+fn hex4(text: &[u8], j: usize) -> u32
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut value: u32 = 0;
+    let mut k: usize = 0;
+    while k < 4 {
+        let d = hex_value(byte_at(text, j.saturating_add(k)));
+        if d >= 16 {
+            return 0x110000;
+        }
+        // Four hex digits never pass 0xFFFF, so nothing wraps
+        value = value.wrapping_mul(16).wrapping_add(d as u32);
+        k += 1;
+    }
+    value
+}
+
+/// Byte `j` of `s`, or 0 past its end.
+fn byte_at(s: &[u8], j: usize) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if j < s.len() { s[j] } else { 0 }
+}
+
+/// Writes code point `point` as UTF-8; one past U+10FFFF writes nothing.
+fn push_utf8(out: &mut Vec<u8>, point: u32)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if point < 0x80 {
+        out.push(point as u8);
+    } else if point < 0x800 {
+        out.push((0xC0 + point / 64) as u8);
+        out.push((0x80 + point % 64) as u8);
+    } else if point < 0x10000 {
+        out.push((0xE0 + point / 4096) as u8);
+        out.push((0x80 + point / 64 % 64) as u8);
+        out.push((0x80 + point % 64) as u8);
+    } else if point < 0x110000 {
+        out.push((0xF0 + point / 262144) as u8);
+        out.push((0x80 + point / 4096 % 64) as u8);
+        out.push((0x80 + point / 64 % 64) as u8);
+        out.push((0x80 + point % 64) as u8);
+    }
+}
+
+/// The value of a number node written with digits only (no sign, fraction or exponent), or `None`, also past
+/// `u64`'s range.
+pub fn unsigned(text: &[u8], n: Node) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if n.kind != NODE_NUMBER || n.start >= n.end || n.end > text.len() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut i = n.start;
+    while i < n.end {
+        let b = text[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(value)
+}
+
+// ---- writing JSON ----
+
+/// Writes `s` as a JSON string: quotes, backslashes and control bytes escaped, every other byte copied. `s`
+/// should be UTF-8 (see `is_utf8`), or the result is not JSON.
+pub fn push_string(out: &mut Vec<u8>, s: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    out.push(b'"');
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        let letter = escape_letter(b);
+        if letter != 0 {
+            out.push(b'\\');
+            out.push(letter);
+        } else if b < 0x20 {
+            out.push(b'\\');
+            out.push(b'u');
+            out.push(b'0');
+            out.push(b'0');
+            out.push(hex_digit(b / 16));
+            out.push(hex_digit(b % 16));
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out.push(b'"');
+}
+
+/// The letter of a byte's short escape, or 0 when it has none.
+fn escape_letter(b: u8) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match b {
+        b'"' => b'"',
+        b'\\' => b'\\',
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        8 => b'b',
+        12 => b'f',
+        _ => 0,
+    }
+}
+
+/// The lowercase hex digit of `v % 16`.
+fn hex_digit(v: u8) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let d = v % 16;
+    if d < 10 { b'0' + d } else { b'W' + d }
+}
+
+/// Writes `n` in decimal.
+pub fn push_decimal(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// Whether `s` is UTF-8 with no overlong forms, no surrogates and nothing past U+10FFFF, which is what a JSON
+/// string may hold.
+pub fn is_utf8(s: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b < 0x80 {
+            i += 1;
+        } else {
+            // The lead byte gives how many continuation bytes follow, and the range the first one must be in
+            let more: usize = if b < 0xC2 { 0 } else if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else if b < 0xF5 { 3 } else { 0 };
+            if more == 0 {
+                return false;
+            }
+            let least: u8 = if b == 0xE0 { 0xA0 } else if b == 0xF0 { 0x90 } else { 0x80 };
+            let most: u8 = if b == 0xED { 0x9F } else if b == 0xF4 { 0x8F } else { 0xBF };
+            let first = byte_at(s, i.saturating_add(1));
+            if first < least || first > most {
+                return false;
+            }
+            let mut k: usize = 2;
+            while k <= more {
+                let c = byte_at(s, i.saturating_add(k));
+                if c < 0x80 || c > 0xBF {
+                    return false;
+                }
+                k += 1;
+            }
+            i = i.saturating_add(more + 1);
+        }
+    }
+    true
+}
+
+/// Writes node `k` and everything in it as compact JSON: no whitespace, strings re-escaped by `push_string`,
+/// numbers and literals as written, and members in their order, duplicates included. `depth` counts the
+/// containers around `k`; nothing deeper than `MAX_DEPTH` is written.
+pub fn push_value(out: &mut Vec<u8>, text: &[u8], doc: &Doc, k: usize, depth: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if depth > MAX_DEPTH || k >= nodes.len() {
+        return;
+    }
+    let n = nodes[k];
+    if n.kind == NODE_STRING || n.kind == NODE_KEY {
+        let s = string(text, n);
+        push_string(out, s.as_slice());
+        return;
+    }
+    if n.kind != NODE_ARRAY && n.kind != NODE_OBJECT {
+        push_span(out, text, n.start, n.end);
+        return;
+    }
+    let object = n.kind == NODE_OBJECT;
+    out.push(if object { b'{' } else { b'[' });
+    let mut child = n.first;
+    let mut any = false;
+    while child < nodes.len() {
+        if any {
+            out.push(b',');
+        }
+        any = true;
+        let c = nodes[child];
+        if object && c.key < nodes.len() {
+            let key = string(text, nodes[c.key]);
+            push_string(out, key.as_slice());
+            out.push(b':');
+        }
+        push_value(out, text, doc, child, depth + 1);
+        if c.next <= child {
+            break;
+        }
+        child = c.next;
+    }
+    out.push(if object { b'}' } else { b']' });
+}
+
+/// Copies `text[start..end]`, as far as `text` reaches.
+fn push_span(out: &mut Vec<u8>, text: &[u8], start: usize, end: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = start;
+    while i < end && i < text.len() {
+        out.push(text[i]);
+        i += 1;
+    }
+}

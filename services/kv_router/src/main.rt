@@ -1,0 +1,351 @@
+//! The KV-affinity router: picks the model replica for each request so that requests sharing a prompt
+//! prefix go to the replica whose KV cache already holds that prefix, unless that replica is busier than the
+//! least loaded one by more than a set slack. Round robin scatters a conversation's turns across replicas, so
+//! each turn recomputes its whole prefix.
+//!
+//! A prompt arrives as the chained hashes of its 16-token blocks (block i's hash covers blocks 0 to i), computed
+//! by the client from the token ids it sends to the model, as the serving engines key their prefix caches. A
+//! hash is a decimal number below 10^19 (the client keeps 63 bits).
+//!
+//! What the verdict claims:
+//! - nothing panics, on any line and under any schedule of the workers that share the table;
+//! - tested, not proved: every line gets an answer, the replica given is always one of the configured ones, and
+//!   the table is emptied before an insert would pass MAX_ENTRIES hashes;
+//! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
+//!   opened. `main`'s own setup calls (and getrandom for the map's seed) are stated, not proved.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `R h1 h2 ... hk`   routes a request whose prompt has k blocks: `A replica matched`, where `matched` is how
+//!                      many leading blocks the chosen replica was last given
+//!   `D replica`        one request on `replica` has finished: `K`, or `U` when it has none in flight
+//!   `L`                gives `L entries load0 load1 ...`
+//!   anything else      gives `?`
+//! Arguments: `kv_router PORT WORKERS REPLICAS MAX_ENTRIES SLACK`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// The longest request line read; a longer one closes the connection.
+const MAX_LINE: usize = 16777216;
+
+/// Which replica last got each prefix, and how many requests each replica has in flight.
+#[derive(Drop)]
+pub struct Table {
+    owner: HashMap<u64, usize>,
+    load: Vec<u64>,
+    max_entries: usize,
+    slack: u64,
+}
+
+impl Table {
+    /// The replica with the fewest requests in flight (the lowest index of equals), and its load.
+    fn least_loaded(&self) -> (usize, u64)
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut best: usize = 0;
+        let mut best_load: u64 = u64::MAX;
+        let mut r: usize = 0;
+        while r < self.load.len() {
+            if self.load[r] < best_load {
+                best = r;
+                best_load = self.load[r];
+            }
+            r += 1;
+        }
+        (best, best_load)
+    }
+
+    /// Chooses the replica for a prompt with block hashes `hashes`, records it as the owner of all of them, and
+    /// gives the replica and how many leading blocks it already had. `None` when there is no replica.
+    pub fn route(&mut self, hashes: &[u64]) -> Option<(usize, usize)>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.load.len() == 0 {
+            return None;
+        }
+        let (least, least_load) = self.least_loaded();
+        // The longest prefix some replica was last given: hashes are chained, so search from the end
+        let mut matched: usize = hashes.len();
+        let mut candidate: usize = least;
+        let mut found = false;
+        while matched > 0 {
+            if let Some(&r) = self.owner.get(&hashes[matched - 1]) {
+                candidate = r;
+                found = true;
+                break;
+            }
+            matched -= 1;
+        }
+        let mut chosen = least;
+        if found && candidate < self.load.len() && self.load[candidate] <= least_load.saturating_add(self.slack) {
+            chosen = candidate;
+        } else {
+            matched = 0;
+        }
+        if chosen >= self.load.len() {
+            return None;
+        }
+        // The table stays under its cap: emptied before the inserts would pass it
+        if self.owner.len().saturating_add(hashes.len()) > self.max_entries {
+            self.owner.clear();
+        }
+        if hashes.len() <= self.max_entries {
+            for &h in hashes {
+                let _ = self.owner.insert(h, chosen);
+            }
+        }
+        self.load[chosen] = self.load[chosen].saturating_add(1);
+        Some((chosen, matched))
+    }
+
+    /// One request on `replica` has finished; false when it had none in flight.
+    pub fn finish(&mut self, replica: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if replica >= self.load.len() || self.load[replica] == 0 {
+            return false;
+        }
+        self.load[replica] = self.load[replica] - 1;
+        true
+    }
+}
+
+// ---- the server ----
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Writes `n` in decimal.
+fn push_decimal(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// The part of `s` before its first space, and the part after that space (empty when there is none).
+fn cut(s: &[u8]) -> (&[u8], &[u8])
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < s.len() && s[i] != b' ' {
+        i += 1;
+    }
+    if i < s.len() {
+        let (word, after) = s.split_at(i);
+        (word, after.split_at(1).1)
+    } else {
+        (s, s.split_at(s.len()).1)
+    }
+}
+
+/// The reply to one request line.
+#[partial]
+fn answer(table: &Mutex<Table>, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if line.len() >= 2 && line[0] == b'R' && line[1] == b' ' {
+        let mut hashes: Vec<u64> = Vec::new();
+        let mut rest = line.split_at(2).1;
+        let mut ok = true;
+        while rest.len() > 0 {
+            let (word, after) = cut(rest);
+            match number(word) {
+                Some(h) => hashes.push(h),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+            rest = after;
+        }
+        let routed = if ok { table.lock().route(hashes.as_slice()) } else { None };
+        match routed {
+            Some((replica, matched)) => {
+                out.push(b'A');
+                out.push(b' ');
+                push_decimal(&mut out, replica as u64);
+                out.push(b' ');
+                push_decimal(&mut out, matched as u64);
+            }
+            None => out.push(b'?'),
+        }
+    } else if line.len() >= 2 && line[0] == b'D' && line[1] == b' ' {
+        match number(line.split_at(2).1) {
+            Some(replica) => {
+                let finished = table.lock().finish(replica as usize);
+                out.push(if finished { b'K' } else { b'U' });
+            }
+            None => out.push(b'?'),
+        }
+    } else if line.len() == 1 && line[0] == b'L' {
+        let table = table.lock();
+        out.push(b'L');
+        out.push(b' ');
+        push_decimal(&mut out, table.owner.len() as u64);
+        for &load in table.load.as_slice() {
+            out.push(b' ');
+            push_decimal(&mut out, load);
+        }
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it or sends a line longer than `MAX_LINE`.
+#[unconfined]
+#[partial]
+fn serve(table: &Mutex<Table>, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(table, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else if pending_line.len() < MAX_LINE {
+                pending_line.push(b);
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, table: &Mutex<Table>)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(table, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// getrandom for the map's seed, starting threads, and the heap's) are stated here, not proved: std's call table
+/// has no row for starting a thread, so no limited function can start one.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() != 5 {
+        return 2;
+    }
+    let (Some(port), Some(workers), Some(replicas), Some(max_entries), Some(slack)) = (
+        number(args[0].as_slice()),
+        number(args[1].as_slice()),
+        number(args[2].as_slice()),
+        number(args[3].as_slice()),
+        number(args[4].as_slice()),
+    ) else {
+        return 2;
+    };
+    if port > 65535 || workers == 0 || workers > 256 || replicas == 0 || replicas > 4096 || max_entries > 1073741824 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    let mut load = Vec::new();
+    let mut r = 0;
+    while r < replicas {
+        load.push(0);
+        r += 1;
+    }
+    let table = Arc::new(Mutex::new(Table { owner: HashMap::new(), load, max_entries: max_entries as usize, slack }));
+    // The other workers on threads of their own and the last one on this thread; none of them returns, so the
+    // table is never dropped
+    let mut w = 1;
+    while w < workers {
+        let (table, listener) = (table.clone(), listener.clone());
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, &table);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, &table);
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

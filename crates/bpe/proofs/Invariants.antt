@@ -1,0 +1,131 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bpe.crate.given use
+    added_at-given, bpe-given, data_matches-given, decode-given, decode_utf8-given, encode-given,
+    encode_plain-given, fold-given, load-given, nfc-given, push_data-given, split_end-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- Reading the table file: every loop counts up to a count the file gives, or to a fixed one.
+abbrev pub load {𝓁} : load-given {𝓁, _}
+load = record {
+  loop-b = λ now. ⊤;
+  loop-b-measure = λ now. 256 - now.b;
+  loop-rank = λ now. ⊤;
+  loop-rank-measure = λ now. now.n_merges - now.rank;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.n_added - now.k;
+  loop-t = λ now. ⊤;
+  loop-t-measure = λ now. now.n_vocab - now.t;
+  loop-f = λ now. ⊤;
+  loop-f-measure = λ now. now.n_folds - now.f;
+  loop-d = λ now. ⊤;
+  loop-d-measure = λ now. now.n_decomp - now.d;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. now.n - now.j;
+  loop-c = λ now. ⊤;
+  loop-c-measure = λ now. now.n_ccc - now.c;
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. now.n_comp - now.p;
+}
+
+abbrev pub fold {𝓁} : fold-given {𝓁, _}
+fold = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.t.fold_cp - now.k;
+}
+
+-- Each character moves the scan 1 to 4 bytes on; its continuation bytes are inside the text (checked first).
+abbrev pub decode_utf8 {𝓁} : decode_utf8-given {𝓁, _}
+decode_utf8 = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.need + 1 - now.k;
+}
+
+-- The insertion sort counts its outer pass up to the length fixed before it (swaps keep it), and walks back to 0.
+abbrev pub nfc {𝓁} : nfc-given {𝓁, _}
+nfc = record {
+  loop-cp = λ now. ⊤;
+  loop-cp-2 = λ now. ⊤;
+  loop-p = λ now. ⊤;
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. now.j;
+  loop-ch = λ now. ⊤;
+}
+
+-- Every run of the regex moves forward through the code points.
+abbrev pub split_end {𝓁} : split_end-given {𝓁, _}
+split_end = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. now.n - now.j;
+  loop-j-then-c-eq1 = λ now. ⊤;
+  loop-j-then-c-eq1-measure = λ now. now.n - now.j;
+  loop-j-then-class_of-eq0 = λ now. ⊤;
+  loop-j-then-class_of-eq0-measure = λ now. now.n - now.j;
+  loop-j-then-class_of-eq0-2 = λ now. ⊤;
+  loop-j-then-class_of-eq0-2-measure = λ now. now.n - now.j;
+  loop-m = λ now. ⊤;
+  loop-m-measure = λ now. now.n - now.m;
+}
+
+-- The merge loop takes at most 4n + 4 turns (each merge adds at most two heap entries); the final walk at most n.
+abbrev pub bpe {𝓁} : bpe-given {𝓁, _}
+bpe = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.n - now.k;
+  loop-p = λ now. now.p < now.n;
+  loop-p-measure = λ now. now.n - now.p;
+  loop-turns = λ now. ⊤;
+  loop-turns-measure = λ now. 4 * now.n + 4 - now.turns;
+  loop-q = λ now. ⊤;
+  loop-q-measure = λ now. now.n - now.steps;
+}
+
+abbrev pub data_matches {𝓁} : data_matches-given {𝓁, _}
+data_matches = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. now.len - now.j;
+}
+
+abbrev pub push_data {𝓁} : push_data-given {𝓁, _}
+push_data = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. now.take - now.j;
+}
+
+abbrev pub added_at {𝓁} : added_at-given {𝓁, _}
+added_at = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.t.added_len - now.k;
+}
+
+-- A split ends past where it starts and inside the text.
+abbrev pub encode_plain {𝓁} : encode_plain-given {𝓁, _}
+encode_plain = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.cps - now.i;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. now.stop - now.j;
+}
+
+-- Each turn moves past one byte, or past a whole added token.
+abbrev pub encode {𝓁} : encode-given {𝓁, _}
+encode = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.text - now.i;
+}
+
+abbrev pub decode {𝓁} : decode-given {𝓁, _}
+decode = record {
+  loop-id = λ now. ⊤;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.t.added_id - now.k;
+}

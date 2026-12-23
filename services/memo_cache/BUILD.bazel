@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The result cache: the stored bytes never pass the cap, and each worker makes socket calls only.
+# `bazel build //services/memo_cache` succeeds only when every proof checks.
+rattle_binary(
+    name = "memo_cache",
+    o3 = True,
+    deps = [
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

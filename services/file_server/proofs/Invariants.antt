@@ -1,0 +1,110 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.file_server.crate.given use
+    false_row-given, field-given, glob_matches-given, is_c_string-given, main-given, push_lossy-given,
+    push_padded-given, some_lines-given, split_last-given, starts_with-given, strip_slashes-given,
+    tool_search-given
+from Prim.Native.Nat use suc, zero
+from Rattle.std.specs.System.Linux use ends_at_first_zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub starts_with {𝓁} : starts_with-given {𝓁, _}
+starts_with = record {
+  loop-i = λ now. (now.i ≤ length now.start.now) × (length now.start.now ≤ length now.whole.now);
+  loop-i-measure = λ now. length now.start - now.i;
+}
+
+-- Leading slashes, then trailing ones, then the copy between them.
+abbrev pub strip_slashes {𝓁} : strip_slashes-given {𝓁, _}
+strip_slashes = record {
+  loop-start = λ now. now.start ≤ length now.path.now;
+  loop-start-measure = λ now. length now.path - now.start;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.path.now);
+  loop-end-measure = λ now. now.end;
+  loop-i = λ now. (now.i ≤ now.end) × (now.end ≤ length now.path.now);
+  loop-i-measure = λ now. now.end - now.i;
+}
+
+abbrev pub split_last {𝓁} : split_last-given {𝓁, _}
+split_last = record {
+  loop-cut = λ now. now.cut ≤ length now.rel.now;
+  loop-cut-measure = λ now. now.cut;
+}
+
+-- The bytes passed were not zero, so where the first zero is gives the same answer for what is left.
+abbrev pub is_c_string {𝓁} : is_c_string-given {𝓁, _}
+is_c_string = record {
+  loop-rest = λ now.
+    (ends_at_first_zero now.rest.now ≡ ends_at_first_zero now.bytes.now) × (1 ≤ length now.rest.now);
+  loop-rest-measure = λ now. length now.rest;
+}
+
+-- A valid sequence of n bytes at i ends inside the text, so the copy stays inside it.
+abbrev pub push_lossy {𝓁} : push_lossy-given {𝓁, _}
+push_lossy = record {
+  loop-i = λ now. now.i ≤ length now.bytes.now;
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-k = λ now. (now.k ≤ now.n) × (now.i + now.n ≤ length now.bytes.now) × (now.i < length now.bytes.now);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub some_lines {𝓁} : some_lines-given {𝓁, _}
+some_lines = record {
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.text.now);
+  loop-i-measure = λ now. length now.text - now.i;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.last - now.k;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.text - now.j;
+}
+
+abbrev pub field {𝓁} : field-given {𝓁, _}
+field = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub push_padded {𝓁} : push_padded-given {𝓁, _}
+push_padded = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.width - now.k;
+}
+
+-- Every kept row is one entry longer than the path, so each index below stays inside its row.
+abbrev pub glob_matches {𝓁} : glob_matches-given {𝓁, _}
+glob_matches = record {
+  loop-i = λ now.
+    (now.i ≤ now.m) × (now.m ≡ length now.pattern.now) × (now.n ≡ length now.path.now) × (now.width ≡ now.n + 1)
+    × (length now.next1 ≡ now.width) × (length now.next2 ≡ now.width) × (length now.next3 ≡ now.width);
+  loop-i-measure = λ now. now.i;
+  loop-j = λ now.
+    (now.j ≤ now.width) × (now.i < now.m) × (now.m ≡ length now.pattern.now) × (now.n ≡ length now.path.now)
+    × (now.width ≡ now.n + 1) × (length now.row ≡ now.width)
+    × (length now.next1 ≡ now.width) × (length now.next2 ≡ now.width) × (length now.next3 ≡ now.width);
+  loop-j-measure = λ now. now.j;
+}
+
+abbrev pub false_row {𝓁} : false_row-given {𝓁, _}
+false_row = record {
+  loop-k = λ now. (now.k ≤ now.width) × (length now.row ≡ now.k);
+  loop-k-measure = λ now. now.width - now.k;
+}
+
+-- A search stops past MAX_ENTRIES (10,000) entries, so its count never overflows.
+abbrev pub tool_search {𝓁} : tool_search-given {𝓁, _}
+tool_search = record {
+  loop-pending = λ now. now.seen ≤ 10000;
+  loop-k = λ now. now.seen ≤ 10000;
+  loop-k-2 = λ now. ⊤;
+}
+
+-- The lines so far: each starts where the last one ended, inside what is pending.
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-count = λ now. ⊤;
+  loop-i = λ now. (now.start ≤ now.i) × (now.i ≤ length now.pending);
+}

@@ -1,0 +1,594 @@
+//! The tool-result memo cache: an agent asks it before calling a pure tool, and stores the tool's
+//! result after. A call is keyed by its canonical JSON form, so one call spelled many ways (key order, spacing,
+//! escapes, `1` against `1.0` against `10e-1`) finds the same entry.
+//!
+//! What the verdict claims:
+//! - tested, not proved: a hit is never another call's result. The key looked up is the whole canonical text,
+//!   compared in full by the map, and the canonical form keeps every value exactly: numbers as exact decimals,
+//!   strings by their decoded bytes;
+//! - the stored bytes never pass the cap set at start (`Usage`'s invariant, kept for every value the program
+//!   holds, under any schedule of the workers that share the store behind one lock);
+//! - nothing panics, on any line (that every line gets an answer is tested);
+//! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
+//!   opened. `main`'s own setup calls are stated, not proved.
+//! Which tools are pure, and so safe to cache, is the client's decision.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `G call`            (call: one JSON value) gives `H result` with the stored result, or `M` for a miss
+//!   `P [call, result]`  stores a result: `S` stored, `X` already stored (kept as it was), `F` over the cap
+//!   `N`                 gives `N entries bytes`
+//!   any other line, or JSON that does not parse or has a repeated object key, gives `?`
+//! Arguments: `memo_cache PORT WORKERS MAX_BYTES`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use json::{Doc, NO_NODE, NODE_ARRAY, NODE_KEY, NODE_NUMBER, NODE_OBJECT, NODE_STRING};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// The longest request line read; a longer one closes the connection.
+const MAX_LINE: usize = 16777216;
+
+// ---- canonical JSON ----
+
+/// Writes node `k` in canonical form: object members sorted by their decoded keys, strings re-escaped by
+/// `json::push_string`, numbers as exact decimals in one spelling (`push_number`), literals as written, no
+/// whitespace. Gives false, and the caller drops what was written, for a repeated object key, a number whose
+/// exponent has more than 15 digits, or nesting deeper than `json::MAX_DEPTH`.
+fn canonical(out: &mut Vec<u8>, text: &[u8], doc: &Doc, k: usize, depth: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let nodes = doc.nodes.as_slice();
+    if depth > json::MAX_DEPTH || k >= nodes.len() {
+        return false;
+    }
+    let n = nodes[k];
+    if n.kind == NODE_STRING || n.kind == NODE_KEY {
+        let s = json::string(text, n);
+        json::push_string(out, s.as_slice());
+        return true;
+    }
+    if n.kind == NODE_NUMBER {
+        return push_number(out, text, n.start, n.end);
+    }
+    if n.kind == NODE_ARRAY {
+        out.push(b'[');
+        let mut child = n.first;
+        let mut any = false;
+        while child < nodes.len() {
+            if any {
+                out.push(b',');
+            }
+            any = true;
+            if !canonical(out, text, doc, child, depth + 1) {
+                return false;
+            }
+            let next = nodes[child].next;
+            if next <= child {
+                break;
+            }
+            child = next;
+        }
+        out.push(b']');
+        return true;
+    }
+    if n.kind == NODE_OBJECT {
+        let (keys, kids) = member_keys(nodes, text, k);
+        out.push(b'{');
+        let mut written: usize = 0;
+        let mut last: usize = 0;
+        while written < keys.len() {
+            let Some(best) = next_key(keys.as_slice(), last, written == 0) else {
+                return false;
+            };
+            if best >= keys.len() || best >= kids.len() {
+                return false;
+            }
+            if written > 0 {
+                out.push(b',');
+            }
+            json::push_string(out, keys[best].as_slice());
+            out.push(b':');
+            if !canonical(out, text, doc, kids[best], depth + 1) {
+                return false;
+            }
+            last = best;
+            written += 1;
+        }
+        out.push(b'}');
+        return true;
+    }
+    // null, true and false
+    push_span(out, text, n.start, n.end);
+    true
+}
+
+/// The decoded keys of object node `object`'s members, and the value node of each, in the text's order.
+fn member_keys(nodes: &[json::Node], text: &[u8], object: usize) -> (Vec<Vec<u8>>, Vec<usize>)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut kids: Vec<usize> = Vec::new();
+    if object >= nodes.len() {
+        return (keys, kids);
+    }
+    let mut child = nodes[object].first;
+    while child < nodes.len() {
+        let c = nodes[child];
+        if c.key < nodes.len() {
+            keys.push(json::string(text, nodes[c.key]));
+            kids.push(child);
+        }
+        if c.next <= child {
+            break;
+        }
+        child = c.next;
+    }
+    (keys, kids)
+}
+
+/// The member to write next: the one whose key is the smallest of those above `keys[last]` (above nothing when
+/// `first`). Gives `None` when two members share that key, and when no key is left.
+fn next_key(keys: &[Vec<u8>], last: usize, first: bool) -> Option<usize>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let floor: &[u8] = if first {
+        &[]
+    } else if last < keys.len() {
+        keys[last].as_slice()
+    } else {
+        return None;
+    };
+    let mut best: usize = keys.len();
+    let mut i: usize = 0;
+    while i < keys.len() {
+        let key = keys[i].as_slice();
+        let above = first || less(floor, key);
+        if above {
+            if best >= keys.len() || less(key, keys[best].as_slice()) {
+                best = i;
+            } else if equal(key, keys[best].as_slice()) {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if best < keys.len() { Some(best) } else { None }
+}
+
+/// Whether `a` comes before `b` in byte order (which for UTF-8 is code point order).
+fn less(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+/// Whether two byte strings are equal.
+fn equal(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Writes the number `text[start..end]` (already checked by the JSON reader) as its exact decimal value in one
+/// spelling: the significant digits without leading or trailing zeros, then `e` and the power of ten when it is
+/// not 0. So `1`, `1.0`, `10e-1` and `0.1e1` all give `1`, and `100` gives `1e2`. Zero is `0`, whatever its
+/// sign. Gives false when the exponent has more than 15 digits.
+fn push_number(out: &mut Vec<u8>, text: &[u8], start: usize, end: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let stop = if end <= text.len() { end } else { text.len() };
+    let mut i = start;
+    let negative = i < stop && text[i] == b'-';
+    if negative {
+        i += 1;
+    }
+    // The significant digits (leading zeros skipped); `fraction` counts every digit after the point
+    let mut digits: Vec<u8> = Vec::new();
+    let mut fraction: u64 = 0;
+    let mut after_point = false;
+    while i < stop && (is_digit(text[i]) || text[i] == b'.') {
+        let b = text[i];
+        if b == b'.' {
+            after_point = true;
+        } else {
+            if digits.len() > 0 || b != b'0' {
+                digits.push(b);
+            }
+            if after_point {
+                fraction = fraction.saturating_add(1);
+            }
+        }
+        i += 1;
+    }
+    let mut exponent: u64 = 0;
+    let mut exponent_negative = false;
+    if i < stop && (text[i] == b'e' || text[i] == b'E') {
+        i += 1;
+        if i < stop && (text[i] == b'-' || text[i] == b'+') {
+            exponent_negative = text[i] == b'-';
+            i += 1;
+        }
+        let mut count: usize = 0;
+        while i < stop {
+            let b = text[i];
+            if b < b'0' || b > b'9' {
+                break;
+            }
+            count = count.saturating_add(1);
+            if count > 15 {
+                return false;
+            }
+            exponent = match exponent.checked_mul(10) {
+                Some(v) => v,
+                None => return false,
+            };
+            exponent = match exponent.checked_add((b - b'0') as u64) {
+                Some(v) => v,
+                None => return false,
+            };
+            i += 1;
+        }
+    }
+    // Trailing zeros move into the power of ten
+    let mut trailing: u64 = 0;
+    while digits.len() > 0 && digits[digits.len() - 1] == b'0' {
+        let _ = digits.pop();
+        trailing = trailing.saturating_add(1);
+    }
+    if digits.len() == 0 {
+        out.push(b'0');
+        return true;
+    }
+    if negative {
+        out.push(b'-');
+    }
+    for &d in digits.as_slice() {
+        out.push(d);
+    }
+    // The power: the exponent, plus the zeros moved, minus the digits after the point (no sum comes near 2^64:
+    // the exponent has at most 15 digits and the counts are at most the text's length)
+    let up = if exponent_negative { trailing } else { exponent.saturating_add(trailing) };
+    let down = if exponent_negative { exponent.saturating_add(fraction) } else { fraction };
+    if up > down {
+        out.push(b'e');
+        json::push_decimal(out, up - down);
+    } else if down > up {
+        out.push(b'e');
+        out.push(b'-');
+        json::push_decimal(out, down - up);
+    }
+    true
+}
+
+fn is_digit(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    b >= b'0' && b <= b'9'
+}
+
+/// Copies `text[start..end]`, as far as `text` reaches.
+fn push_span(out: &mut Vec<u8>, text: &[u8], start: usize, end: usize)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i = start;
+    while i < end && i < text.len() {
+        out.push(text[i]);
+        i += 1;
+    }
+}
+
+/// The canonical text of the one JSON value in `body`, or `None`.
+#[partial]
+fn key_of(body: &[u8]) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let doc = match json::parse(body) {
+        Some(d) => d,
+        None => return None,
+    };
+    // The document is used through its nodes here, so dropping it drops the node vector, whose calls are
+    // the heap's (a whole `Doc` would be dropped through its derived drop, which a limit cannot see into)
+    if doc.nodes.len() == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if canonical(&mut out, body, &doc, 0, 0) { Some(out) } else { None }
+}
+
+/// The canonical call and the compact result of a `[call, result]` body, or `None`.
+#[partial]
+fn entry_of(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let doc = match json::parse(body) {
+        Some(d) => d,
+        None => return None,
+    };
+    // The document is used through its nodes here, so dropping it drops the node vector, whose calls are
+    // the heap's (a whole `Doc` would be dropped through its derived drop, which a limit cannot see into)
+    if doc.nodes.len() == 0 {
+        return None;
+    }
+    let call = json::element(&doc, 0, 0);
+    let result = json::element(&doc, 0, 1);
+    if call == NO_NODE || result == NO_NODE || json::element(&doc, 0, 2) != NO_NODE {
+        return None;
+    }
+    let mut key = Vec::new();
+    if !canonical(&mut key, body, &doc, call, 1) {
+        return None;
+    }
+    let mut value = Vec::new();
+    json::push_value(&mut value, body, &doc, result, 1);
+    Some((key, value))
+}
+
+// ---- the store ----
+
+/// Bytes held against the cap. Verified code keeps `within` true for every `Usage` that exists.
+#[derive(Clone, Copy)]
+pub struct Usage {
+    bytes: u64,
+    max: u64,
+    ghost within: { bytes ≤ max },
+}
+
+impl Usage {
+    pub fn new(max: u64) -> Usage
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        Usage { bytes: 0, max }
+    }
+
+    /// Takes `size` more bytes if they fit under the cap, and says whether it did. A refusal changes nothing.
+    pub fn try_take(&mut self, size: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        if size > self.max - self.bytes {
+            return false;
+        }
+        self.bytes = self.bytes + size;
+        true
+    }
+}
+
+/// Every stored result, keyed by its call's canonical text. It lives behind one lock.
+#[derive(Drop)]
+pub struct Store {
+    entries: HashMap<Vec<u8>, Vec<u8>>,
+    usage: Usage,
+}
+
+impl Store {
+    /// A copy of the result stored for `key`, if any.
+    pub fn get(&self, key: &Vec<u8>) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match self.entries.get(key) {
+            Some(value) => {
+                let mut copy = Vec::new();
+                for &b in value.as_slice() {
+                    copy.push(b);
+                }
+                Some(copy)
+            }
+            None => None,
+        }
+    }
+
+    /// Stores `value` for `key` unless the key is stored already or the pair does not fit under the cap.
+    pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> u8
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.entries.contains_key(&key) {
+            return b'X';
+        }
+        let size = (key.len() as u64).saturating_add(value.len() as u64);
+        if !self.usage.try_take(size) {
+            return b'F';
+        }
+        let _ = self.entries.insert(key, value);
+        b'S'
+    }
+
+    /// The number of entries and the bytes they hold.
+    pub fn counts(&self) -> (u64, u64)
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        (self.entries.len() as u64, self.usage.bytes)
+    }
+}
+
+// ---- the server ----
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// The reply to one request line.
+#[partial]
+fn answer(store: &Mutex<Store>, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if line.len() == 1 && line[0] == b'N' {
+        let (entries, bytes) = store.lock().counts();
+        out.push(b'N');
+        out.push(b' ');
+        json::push_decimal(&mut out, entries);
+        out.push(b' ');
+        json::push_decimal(&mut out, bytes);
+    } else if line.len() >= 2 && line[1] == b' ' && line[0] == b'G' {
+        match key_of(line.split_at(2).1) {
+            Some(key) => match store.lock().get(&key) {
+                Some(value) => {
+                    out.push(b'H');
+                    out.push(b' ');
+                    for &b in value.as_slice() {
+                        out.push(b);
+                    }
+                }
+                None => out.push(b'M'),
+            },
+            None => out.push(b'?'),
+        }
+    } else if line.len() >= 2 && line[1] == b' ' && line[0] == b'P' {
+        match entry_of(line.split_at(2).1) {
+            Some((key, value)) => {
+                let code = store.lock().put(key, value);
+                out.push(code);
+            }
+            None => out.push(b'?'),
+        }
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it or sends a line longer than `MAX_LINE`.
+#[unconfined]
+#[partial]
+fn serve(store: &Mutex<Store>, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(store, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else if pending_line.len() < MAX_LINE {
+                pending_line.push(b);
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, store: &Mutex<Store>)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(store, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// getrandom for the map's seed, starting threads, and the heap's) are stated here, not proved: std's call table
+/// has no row for starting a thread, so no limited function can start one.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() != 3 {
+        return 2;
+    }
+    let (Some(port), Some(workers), Some(max)) =
+        (number(args[0].as_slice()), number(args[1].as_slice()), number(args[2].as_slice())) else {
+        return 2;
+    };
+    if port > 65535 || workers == 0 || workers > 256 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    let store = Arc::new(Mutex::new(Store { entries: HashMap::new(), usage: Usage::new(max) }));
+    // The other workers on threads of their own and the last one on this thread; none of them returns, so the
+    // store is never dropped
+    let mut w = 1;
+    while w < workers {
+        let (store, listener) = (store.clone(), listener.clone());
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, &store);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, &store);
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

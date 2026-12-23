@@ -1,0 +1,46 @@
+[
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "a byte read without checking it is inside the command",
+    "expect": "in impl-Parser-byte",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        match self.s.get(j) {\n            Some(&c) => c,\n            None => 0,\n        }\n",
+        "new": "        self.s[j]\n"
+      }
+    ]
+  },
+  {
+    "what": "a loop of `&&` and `||` without its progress check",
+    "expect": "in impl-Parser-parse_and_or",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "                self.parse_pipeline(depth, names)?;\n            } else {\n                return Ok(());\n            }\n            if self.stuck(before) {\n                return Err(self.refuse(SYNTAX, self.i));\n            }\n",
+        "new": "                self.parse_pipeline(depth, names)?;\n            } else {\n                return Ok(());\n            }\n"
+      }
+    ]
+  },
+  {
+    "what": "a `bash -c` script parsed at the same depth, so nesting has no bound",
+    "expect": "in impl-Parser-run_script",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let mut sub = Parser::new(script, at);\n        match sub.parse_script(depth + 1, names) {\n",
+        "new": "        let mut sub = Parser::new(script, at);\n        match sub.parse_script(depth, names) {\n"
+      }
+    ]
+  }
+]

@@ -1,0 +1,55 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.request_queue.crate.given use
+    cut-given, impl-Queue-cancel-given, impl-Queue-finish-given, impl-Queue-new-given, impl-Queue-take-given,
+    push_decimal-given, serve-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub push_decimal {𝓁} : push_decimal-given {𝓁, _}
+push_decimal = record {
+  loop-count = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-measure = λ now. 20 - now.count;
+  loop-count-2 = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-2-measure = λ now. now.count;
+}
+
+abbrev pub cut {𝓁} : cut-given {𝓁, _}
+cut = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub impl-Queue-new {𝓁} : impl-Queue-new-given {𝓁, _}
+impl-Queue-new = record {
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. now.programs - now.p;
+}
+
+abbrev pub impl-Queue-take {𝓁} : impl-Queue-take-given {𝓁, _}
+impl-Queue-take = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub impl-Queue-finish {𝓁} : impl-Queue-finish-given {𝓁, _}
+impl-Queue-finish = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.run_ids - now.j;
+}
+
+abbrev pub impl-Queue-cancel {𝓁} : impl-Queue-cancel-given {𝓁, _}
+impl-Queue-cancel = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.ids - now.j;
+}
+
+abbrev pub serve {𝓁} : serve-given {𝓁, _}
+serve = record {
+  loop-stream = λ now. length now.buffer ≡ 65536;
+  loop-b = λ now. length now.buffer ≡ 65536;
+}

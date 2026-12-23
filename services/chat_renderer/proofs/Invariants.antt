@@ -1,0 +1,140 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.chat_renderer.crate.given use
+    answer_ready-given, assistant-given, at-given, children-given, code_point-given, find-given,
+    last_query-given, piece-given, push_python-given, push_python-size-type, push_span-given,
+    push_u32-given, push_u64-given, read_u64-given, render-given, strip_newlines-given, tools_section-given,
+    trim-given, trusted-given, truthy-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- Every scan moves forward through its text or its node list, or back to its start.
+abbrev pub trusted {𝓁} : trusted-given {𝓁, _}
+trusted = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.text - now.i;
+}
+
+abbrev pub code_point {𝓁} : code_point-given {𝓁, _}
+code_point = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+-- Stepping back over continuation bytes stays inside the text: the end never passes its length.
+abbrev pub trim {𝓁} : trim-given {𝓁, _}
+trim = record {
+  loop-start = λ now. ⊤;
+  loop-start-measure = λ now. length now.s - now.start;
+  loop-end = λ now. now.end ≤ length now.s.now;
+  loop-end-measure = λ now. now.end;
+  loop-k = λ now. (now.k < length now.s.now) × (now.k < now.end);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub piece {𝓁} : piece-given {𝓁, _}
+piece = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub at {𝓁} : at-given {𝓁, _}
+at = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.pat - now.j;
+}
+
+abbrev pub find {𝓁} : find-given {𝓁, _}
+find = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub strip_newlines {𝓁} : strip_newlines-given {𝓁, _}
+strip_newlines = record {
+  loop-start = λ now. ⊤;
+  loop-start-measure = λ now. length now.s - now.start;
+  loop-end = λ now. now.end ≤ length now.s.now;
+  loop-end-measure = λ now. now.end;
+}
+
+-- Values of a container are followed only forward, so the nodes after `child` shrink.
+abbrev pub children {𝓁} : children-given {𝓁, _}
+children = record {
+  loop-child = λ now. ⊤;
+  loop-child-measure = λ now. length now.nodes - now.child;
+}
+
+abbrev pub truthy {𝓁} : truthy-given {𝓁, _}
+truthy = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.text - now.i;
+}
+
+abbrev pub push_span {𝓁} : push_span-given {𝓁, _}
+push_span = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.text - now.i;
+}
+
+-- Each nested container is one level deeper, and nothing past `MAX_DEPTH` (64) is written.
+abbrev pub push_python-size {𝓁} : push_python-size-type {𝓁}
+push_python-size _ _ _ _ depth = 65 - depth
+
+abbrev pub push_python {𝓁} : push_python-given {𝓁, _}
+push_python = record {
+  loop-child = λ now. ⊤;
+  loop-child-measure = λ now. length now.nodes - now.child;
+}
+
+abbrev pub assistant {𝓁} : assistant-given {𝓁, _}
+assistant = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.list - now.k;
+}
+
+abbrev pub tools_section {𝓁} : tools_section-given {𝓁, _}
+tools_section = record {
+  loop-tool = λ now. ⊤;
+}
+
+-- The scan for the last user query walks back from the end.
+abbrev pub last_query {𝓁} : last_query-given {𝓁, _}
+last_query = record {
+  loop-k = λ now. now.k ≤ length now.messages.now;
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub render {𝓁} : render-given {𝓁, _}
+render = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.messages - now.k;
+}
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+abbrev pub push_u32 {𝓁} : push_u32-given {𝓁, _}
+push_u32 = record {
+  loop-k = λ now. now.k ≤ 4;
+  loop-k-measure = λ now. 4 - now.k;
+}
+
+abbrev pub read_u64 {𝓁} : read_u64-given {𝓁, _}
+read_u64 = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub answer_ready {𝓁} : answer_ready-given {𝓁, _}
+answer_ready = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.pending - now.at;
+}

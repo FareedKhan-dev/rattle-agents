@@ -1,0 +1,448 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+-- The free functions' loops first, then the parser's loops, then the recursion: every method carries a size,
+-- (33 - depth) * 64 + rank, that falls on every call.
+
+from Rattle.shell_checker.crate.given use
+    allow_list-given, base_of-given, contains-given, copy_list-given, copy_of-given, later_has-given, main-given,
+    push_u64-given, read_all-given, read_length-given, reply_to-given, strip_line_tabs-given, unescape_heredoc-given,
+    write_all-given,
+    impl-Parser-ansi_c-given, impl-Parser-brace_expansion-given, impl-Parser-brace_param-given,
+    impl-Parser-command_words_in-given, impl-Parser-dollar_or_backtick-given, impl-Parser-double_quoted-given,
+    impl-Parser-find_byte-given, impl-Parser-function_parens-given, impl-Parser-heredoc_start-given,
+    impl-Parser-plain_word_end-given, impl-Parser-read_heredoc-given, impl-Parser-skip_blanks-given,
+    impl-Parser-try_redirection-given, impl-Parser-unwrap-given, impl-Parser-word_piece-given,
+    impl-Parser-arith-given, impl-Parser-assignment-given, impl-Parser-backtick-given,
+    impl-Parser-double_quoted_body-given, impl-Parser-parse_and_or-given, impl-Parser-parse_case-given,
+    impl-Parser-parse_cond-given, impl-Parser-parse_for-given, impl-Parser-parse_if-given,
+    impl-Parser-parse_list-given, impl-Parser-parse_pipeline-given, impl-Parser-parse_simple-given,
+    impl-Parser-read_pending-given, impl-Parser-read_regex-given, impl-Parser-read_word-given,
+    impl-Parser-redirections_after-given, impl-Parser-shell-given, impl-Parser-skip_newlines-given,
+    impl-Parser-arith-size-type, impl-Parser-assignment-size-type, impl-Parser-backtick-size-type,
+    impl-Parser-brace_param-size-type, impl-Parser-command_words-size-type, impl-Parser-command_words_in-size-type,
+    impl-Parser-compound-size-type, impl-Parser-dollar_or_backtick-size-type, impl-Parser-double_quoted-size-type,
+    impl-Parser-double_quoted_body-size-type, impl-Parser-expect_reserved-size-type,
+    impl-Parser-function_body-size-type, impl-Parser-nested_list-size-type, impl-Parser-newline-size-type,
+    impl-Parser-parse_and_or-size-type, impl-Parser-parse_case-size-type, impl-Parser-parse_command-size-type,
+    impl-Parser-parse_cond-size-type, impl-Parser-parse_for-size-type, impl-Parser-parse_if-size-type,
+    impl-Parser-parse_list-size-type, impl-Parser-parse_pipeline-size-type, impl-Parser-parse_script-size-type,
+    impl-Parser-parse_simple-size-type, impl-Parser-process_subst-size-type, impl-Parser-read_heredoc-size-type,
+    impl-Parser-read_pending-size-type, impl-Parser-read_regex-size-type, impl-Parser-read_word-size-type,
+    impl-Parser-redirections_after-size-type, impl-Parser-run_script-size-type, impl-Parser-shell-size-type,
+    impl-Parser-skip_newlines-size-type, impl-Parser-try_redirection-size-type, impl-Parser-word_piece-size-type
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub copy_of {𝓁} : copy_of-given {𝓁, _}
+copy_of = record { loop-x = λ now. ⊤ }
+
+abbrev pub contains {𝓁} : contains-given {𝓁, _}
+contains = record {
+  loop-k = λ now. now.k ≤ length now.list.now;
+  loop-k-measure = λ now. length now.list - now.k;
+}
+
+abbrev pub copy_list {𝓁} : copy_list-given {𝓁, _}
+copy_list = record {
+  loop-k = λ now. now.k ≤ length now.list.now;
+  loop-k-measure = λ now. length now.list - now.k;
+}
+
+-- `cut` stays at most the name's length, so the split is in bounds.
+abbrev pub base_of {𝓁} : base_of-given {𝓁, _}
+base_of = record {
+  loop-k = λ now. (now.k ≤ length now.name.now) × (now.cut ≤ length now.name.now);
+  loop-k-measure = λ now. length now.name - now.k;
+}
+
+abbrev pub later_has {𝓁} : later_has-given {𝓁, _}
+later_has = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.lit - now.k;
+}
+
+abbrev pub unescape_heredoc {𝓁} : unescape_heredoc-given {𝓁, _}
+unescape_heredoc = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.body - now.i;
+}
+
+abbrev pub strip_line_tabs {𝓁} : strip_line_tabs-given {𝓁, _}
+strip_line_tabs = record { loop-c = λ now. ⊤ }
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+abbrev pub reply_to {𝓁} : reply_to-given {𝓁, _}
+reply_to = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.names - now.k;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.names - now.j;
+  loop-b = λ now. ⊤;
+}
+
+abbrev pub allow_list {𝓁} : allow_list-given {𝓁, _}
+allow_list = record { loop-b = λ now. ⊤ }
+
+abbrev pub read_length {𝓁} : read_length-given {𝓁, _}
+read_length = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub read_all {𝓁} : read_all-given {𝓁, _}
+read_all = record {
+  loop-count = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}
+
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record { loop-bytes = λ now. ⊤ }
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record { loop-rest = λ now. ⊤ }
+
+-- ---- the parser's loops ----
+-- Scans move forward through the command text `s`; the scan position is `self.i` or a local `j` or `k`.
+
+abbrev pub impl-Parser-ansi_c {𝓁} : impl-Parser-ansi_c-given {𝓁, _}
+impl-Parser-ansi_c = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.s - now.self.i;
+}
+
+abbrev pub impl-Parser-brace_expansion {𝓁} : impl-Parser-brace_expansion-given {𝓁, _}
+impl-Parser-brace_expansion = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.s - now.j;
+}
+
+abbrev pub impl-Parser-brace_param {𝓁} : impl-Parser-brace_param-given {𝓁, _}
+impl-Parser-brace_param = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-command_words_in {𝓁} : impl-Parser-command_words_in-given {𝓁, _}
+impl-Parser-command_words_in = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.rest - now.j;
+  loop-k = λ now. (now.k ≤ length now.rest.now) × (now.j < now.k);
+  loop-k-measure = λ now. length now.rest - now.k;
+  loop-k-then-same = λ now. ⊤;
+  loop-k-then-same-measure = λ now. length now.rest - now.k;
+  loop-k-then-same-2 = λ now. ⊤;
+  loop-k-then-same-2-measure = λ now. length now.rest - now.k;
+}
+
+abbrev pub impl-Parser-dollar_or_backtick {𝓁} : impl-Parser-dollar_or_backtick-given {𝓁, _}
+impl-Parser-dollar_or_backtick = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.s - now.self.i;
+}
+
+abbrev pub impl-Parser-double_quoted {𝓁} : impl-Parser-double_quoted-given {𝓁, _}
+impl-Parser-double_quoted = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-find_byte {𝓁} : impl-Parser-find_byte-given {𝓁, _}
+impl-Parser-find_byte = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.s - now.j;
+}
+
+abbrev pub impl-Parser-function_parens {𝓁} : impl-Parser-function_parens-given {𝓁, _}
+impl-Parser-function_parens = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.s - now.j;
+}
+
+-- A quoted part ends at its closing quote, which is checked to lie at or after the scan.
+abbrev pub impl-Parser-heredoc_start {𝓁} : impl-Parser-heredoc_start-given {𝓁, _}
+impl-Parser-heredoc_start = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.s - now.self.i;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.end - now.k;
+  loop-k-then-c-eq34 = λ now. ⊤;
+  loop-k-then-c-eq34-measure = λ now. now.end - now.k;
+}
+
+abbrev pub impl-Parser-plain_word_end {𝓁} : impl-Parser-plain_word_end-given {𝓁, _}
+impl-Parser-plain_word_end = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.s - now.j;
+}
+
+abbrev pub impl-Parser-read_heredoc {𝓁} : impl-Parser-read_heredoc-given {𝓁, _}
+impl-Parser-read_heredoc = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+  loop-from = λ now. ⊤;
+  loop-from-measure = λ now. now.line_end - now.from;
+}
+
+abbrev pub impl-Parser-skip_blanks {𝓁} : impl-Parser-skip_blanks-given {𝓁, _}
+impl-Parser-skip_blanks = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.s - now.self.i;
+  loop-self-then-c-eq35 = λ now. ⊤;
+  loop-self-then-c-eq35-measure = λ now. length now.self.s - now.self.i;
+}
+
+abbrev pub impl-Parser-try_redirection {𝓁} : impl-Parser-try_redirection-given {𝓁, _}
+impl-Parser-try_redirection = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.s - now.j;
+}
+
+abbrev pub impl-Parser-unwrap {𝓁} : impl-Parser-unwrap-given {𝓁, _}
+impl-Parser-unwrap = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.rest - now.k;
+}
+
+abbrev pub impl-Parser-word_piece {𝓁} : impl-Parser-word_piece-given {𝓁, _}
+impl-Parser-word_piece = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.end - now.k;
+}
+
+-- Loops whose turns call the parser end because `stuck` refuses a turn that did not move the position, so
+-- `usize::MAX - i` falls on every turn; scans of the text or of a list end by their own index.
+
+abbrev pub impl-Parser-arith {𝓁} : impl-Parser-arith-given {𝓁, _}
+impl-Parser-arith = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-assignment {𝓁} : impl-Parser-assignment-given {𝓁, _}
+impl-Parser-assignment = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.self.s - now.j;
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-backtick {𝓁} : impl-Parser-backtick-given {𝓁, _}
+impl-Parser-backtick = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. length now.self.s - now.self.i;
+}
+
+abbrev pub impl-Parser-double_quoted_body {𝓁} : impl-Parser-double_quoted_body-given {𝓁, _}
+impl-Parser-double_quoted_body = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_and_or {𝓁} : impl-Parser-parse_and_or-given {𝓁, _}
+impl-Parser-parse_and_or = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_case {𝓁} : impl-Parser-parse_case-given {𝓁, _}
+impl-Parser-parse_case = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+  loop-self-2 = λ now. ⊤;
+  loop-self-2-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_cond {𝓁} : impl-Parser-parse_cond-given {𝓁, _}
+impl-Parser-parse_cond = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_for {𝓁} : impl-Parser-parse_for-given {𝓁, _}
+impl-Parser-parse_for = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.end - now.k;
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_if {𝓁} : impl-Parser-parse_if-given {𝓁, _}
+impl-Parser-parse_if = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_list {𝓁} : impl-Parser-parse_list-given {𝓁, _}
+impl-Parser-parse_list = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_pipeline {𝓁} : impl-Parser-parse_pipeline-given {𝓁, _}
+impl-Parser-parse_pipeline = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+  loop-self-2 = λ now. ⊤;
+  loop-self-2-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-parse_simple {𝓁} : impl-Parser-parse_simple-given {𝓁, _}
+impl-Parser-parse_simple = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-read_pending {𝓁} : impl-Parser-read_pending-given {𝓁, _}
+impl-Parser-read_pending = record {
+  loop-pending = λ now. ⊤;
+  loop-pending-measure = λ now. length now.pending;
+}
+
+abbrev pub impl-Parser-read_regex {𝓁} : impl-Parser-read_regex-given {𝓁, _}
+impl-Parser-read_regex = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-read_word {𝓁} : impl-Parser-read_word-given {𝓁, _}
+impl-Parser-read_word = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-redirections_after {𝓁} : impl-Parser-redirections_after-given {𝓁, _}
+impl-Parser-redirections_after = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+abbrev pub impl-Parser-shell {𝓁} : impl-Parser-shell-given {𝓁, _}
+impl-Parser-shell = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.rest - now.k;
+  loop-h = λ now. ⊤;
+  loop-h-measure = λ now. length now.self.heredocs - now.h;
+}
+
+abbrev pub impl-Parser-skip_newlines {𝓁} : impl-Parser-skip_newlines-given {𝓁, _}
+impl-Parser-skip_newlines = record {
+  loop-self = λ now. ⊤;
+  loop-self-measure = λ now. 18446744073709551615 - now.self.i;
+}
+
+-- Recursion: a method calls a lower rank at the same depth, or any rank one level deeper (`depth < 32` is
+-- checked before every deeper call), and every rank is below 64.
+
+abbrev pub impl-Parser-run_script-size {𝓁} : impl-Parser-run_script-size-type {𝓁}
+impl-Parser-run_script-size _ depth _ _ _ = (33 - depth) * 64 + 1
+
+abbrev pub impl-Parser-read_heredoc-size {𝓁} : impl-Parser-read_heredoc-size-type {𝓁}
+impl-Parser-read_heredoc-size _ depth _ _ = (33 - depth) * 64 + 2
+
+abbrev pub impl-Parser-read_pending-size {𝓁} : impl-Parser-read_pending-size-type {𝓁}
+impl-Parser-read_pending-size _ depth _ = (33 - depth) * 64 + 3
+
+abbrev pub impl-Parser-newline-size {𝓁} : impl-Parser-newline-size-type {𝓁}
+impl-Parser-newline-size _ depth _ = (33 - depth) * 64 + 4
+
+abbrev pub impl-Parser-skip_newlines-size {𝓁} : impl-Parser-skip_newlines-size-type {𝓁}
+impl-Parser-skip_newlines-size _ depth _ = (33 - depth) * 64 + 5
+
+abbrev pub impl-Parser-expect_reserved-size {𝓁} : impl-Parser-expect_reserved-size-type {𝓁}
+impl-Parser-expect_reserved-size _ depth _ _ = (33 - depth) * 64 + 6
+
+abbrev pub impl-Parser-nested_list-size {𝓁} : impl-Parser-nested_list-size-type {𝓁}
+impl-Parser-nested_list-size _ depth _ = (33 - depth) * 64 + 7
+
+abbrev pub impl-Parser-arith-size {𝓁} : impl-Parser-arith-size-type {𝓁}
+impl-Parser-arith-size _ depth _ _ = (33 - depth) * 64 + 8
+
+abbrev pub impl-Parser-double_quoted-size {𝓁} : impl-Parser-double_quoted-size-type {𝓁}
+impl-Parser-double_quoted-size _ depth _ _ = (33 - depth) * 64 + 9
+
+abbrev pub impl-Parser-brace_param-size {𝓁} : impl-Parser-brace_param-size-type {𝓁}
+impl-Parser-brace_param-size _ depth _ = (33 - depth) * 64 + 10
+
+abbrev pub impl-Parser-backtick-size {𝓁} : impl-Parser-backtick-size-type {𝓁}
+impl-Parser-backtick-size _ depth _ = (33 - depth) * 64 + 11
+
+abbrev pub impl-Parser-dollar_or_backtick-size {𝓁} : impl-Parser-dollar_or_backtick-size-type {𝓁}
+impl-Parser-dollar_or_backtick-size _ depth _ _ = (33 - depth) * 64 + 12
+
+abbrev pub impl-Parser-word_piece-size {𝓁} : impl-Parser-word_piece-size-type {𝓁}
+impl-Parser-word_piece-size _ depth _ _ = (33 - depth) * 64 + 13
+
+abbrev pub impl-Parser-read_word-size {𝓁} : impl-Parser-read_word-size-type {𝓁}
+impl-Parser-read_word-size _ depth _ = (33 - depth) * 64 + 14
+
+abbrev pub impl-Parser-read_regex-size {𝓁} : impl-Parser-read_regex-size-type {𝓁}
+impl-Parser-read_regex-size _ depth _ = (33 - depth) * 64 + 15
+
+abbrev pub impl-Parser-double_quoted_body-size {𝓁} : impl-Parser-double_quoted_body-size-type {𝓁}
+impl-Parser-double_quoted_body-size _ depth _ = (33 - depth) * 64 + 16
+
+abbrev pub impl-Parser-try_redirection-size {𝓁} : impl-Parser-try_redirection-size-type {𝓁}
+impl-Parser-try_redirection-size _ depth _ = (33 - depth) * 64 + 17
+
+abbrev pub impl-Parser-redirections_after-size {𝓁} : impl-Parser-redirections_after-size-type {𝓁}
+impl-Parser-redirections_after-size _ depth _ = (33 - depth) * 64 + 18
+
+abbrev pub impl-Parser-assignment-size {𝓁} : impl-Parser-assignment-size-type {𝓁}
+impl-Parser-assignment-size _ depth _ = (33 - depth) * 64 + 19
+
+abbrev pub impl-Parser-process_subst-size {𝓁} : impl-Parser-process_subst-size-type {𝓁}
+impl-Parser-process_subst-size _ depth _ = (33 - depth) * 64 + 20
+
+abbrev pub impl-Parser-function_body-size {𝓁} : impl-Parser-function_body-size-type {𝓁}
+impl-Parser-function_body-size _ depth _ _ = (33 - depth) * 64 + 21
+
+abbrev pub impl-Parser-command_words-size {𝓁} : impl-Parser-command_words-size-type {𝓁}
+impl-Parser-command_words-size _ depth _ _ _ = (33 - depth) * 64 + 22
+
+abbrev pub impl-Parser-shell-size {𝓁} : impl-Parser-shell-size-type {𝓁}
+impl-Parser-shell-size _ depth _ _ _ _ = (33 - depth) * 64 + 23
+
+abbrev pub impl-Parser-command_words_in-size {𝓁} : impl-Parser-command_words_in-size-type {𝓁}
+impl-Parser-command_words_in-size _ depth _ _ _ = (33 - depth) * 64 + 24
+
+abbrev pub impl-Parser-parse_simple-size {𝓁} : impl-Parser-parse_simple-size-type {𝓁}
+impl-Parser-parse_simple-size _ depth _ = (33 - depth) * 64 + 25
+
+abbrev pub impl-Parser-parse_command-size {𝓁} : impl-Parser-parse_command-size-type {𝓁}
+impl-Parser-parse_command-size _ depth _ = (33 - depth) * 64 + 26
+
+abbrev pub impl-Parser-parse_pipeline-size {𝓁} : impl-Parser-parse_pipeline-size-type {𝓁}
+impl-Parser-parse_pipeline-size _ depth _ = (33 - depth) * 64 + 27
+
+abbrev pub impl-Parser-parse_and_or-size {𝓁} : impl-Parser-parse_and_or-size-type {𝓁}
+impl-Parser-parse_and_or-size _ depth _ = (33 - depth) * 64 + 28
+
+abbrev pub impl-Parser-parse_list-size {𝓁} : impl-Parser-parse_list-size-type {𝓁}
+impl-Parser-parse_list-size _ depth _ _ = (33 - depth) * 64 + 29
+
+abbrev pub impl-Parser-parse_if-size {𝓁} : impl-Parser-parse_if-size-type {𝓁}
+impl-Parser-parse_if-size _ depth _ = (33 - depth) * 64 + 30
+
+abbrev pub impl-Parser-parse_for-size {𝓁} : impl-Parser-parse_for-size-type {𝓁}
+impl-Parser-parse_for-size _ depth _ = (33 - depth) * 64 + 31
+
+abbrev pub impl-Parser-parse_case-size {𝓁} : impl-Parser-parse_case-size-type {𝓁}
+impl-Parser-parse_case-size _ depth _ = (33 - depth) * 64 + 32
+
+abbrev pub impl-Parser-parse_cond-size {𝓁} : impl-Parser-parse_cond-size-type {𝓁}
+impl-Parser-parse_cond-size _ depth _ = (33 - depth) * 64 + 33
+
+abbrev pub impl-Parser-compound-size {𝓁} : impl-Parser-compound-size-type {𝓁}
+impl-Parser-compound-size _ depth _ = (33 - depth) * 64 + 34
+
+abbrev pub impl-Parser-parse_script-size {𝓁} : impl-Parser-parse_script-size-type {𝓁}
+impl-Parser-parse_script-size _ depth _ = (33 - depth) * 64 + 35

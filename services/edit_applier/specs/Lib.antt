@@ -1,0 +1,29 @@
+-- What the edit applier promises. A file and the two texts are lists of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- `old` occurs in `text` at byte `at`: it fits there, and the bytes there are `old`.
+abbrev pub Hit : List ℕ → List ℕ → ℕ → Type 0
+Hit text old at = (at + length old ≤ length text) × (take (length old) (drop at text) ≡ old)
+
+-- No place in `text` holds `old`.
+abbrev pub NoHit : List ℕ → List ℕ → Type 0
+NoHit text old = (at : ℕ) → ¬ (Hit text old at)
+
+-- `at` is the only place in `text` that holds `old`.
+abbrev pub OnlyHit : List ℕ → List ℕ → ℕ → Type 0
+OnlyHit text old at = (other : ℕ) → Hit text old other → other ≡ at
+
+-- `text` with the `count` bytes at `at` replaced by `new`: the bytes before and after stay as they were.
+abbrev pub splice : List ℕ → ℕ → ℕ → List ℕ → List ℕ
+splice text at count new = take at text ++ new ++ drop (at + count) text
+
+-- What the search has found below `at`: no place, or one place and no other.
+abbrev pub Seen : List ℕ → List ℕ → ℕ → Option ℕ → Type 0
+Seen text old at None = (q : ℕ) → q < at → ¬ (Hit text old q)
+Seen text old at (Some first) =
+    (first < at) × Hit text old first × ((q : ℕ) → q < at → Hit text old q → q ≡ first)

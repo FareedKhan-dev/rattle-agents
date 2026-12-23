@@ -1,0 +1,472 @@
+//! The agent memory index: an agent adds memories (short texts) and asks for the k most relevant to a
+//! query, ranked by BM25 in integers, so a recall inside the agent's loop is one lookup, not a model call.
+//!
+//! The score of memory d for query q, summed over q's distinct words w that occur in d:
+//!   idf(w) × 1024 × tf × 2200 / (tf × 1000 + 300 + 900 × len(d) × N / total)
+//! with idf(w) = log2_16(2N + 2) − log2_16(2 df(w) + 1), where log2_16(x) is 16 × log2(x) to the nearest step of a
+//! 3-bit table. That is BM25 with k1 = 1.2 and b = 0.75 (Lucene's idf, which is never negative), scaled to
+//! integers. Ties go to the earlier memory. Words are runs of ASCII letters and digits (lowercased) and of bytes
+//! from 0x80 up (UTF-8 kept whole); every other byte separates words.
+//!
+//! What the verdict claims:
+//! - nothing panics, on any line and under any schedule of the workers that share the index;
+//! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
+//!   opened. `main`'s own setup calls (and getrandom for the map's seed) are stated, not proved.
+//! Tested, not proved: every line gets an answer, and a query's top k equal a brute-force ranking.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `A text`        adds a memory: `I id` (ids count from 0), or `F` when MAX_MEMORIES are held
+//!   `Q k text`      the k (1 to 100) best memories for the query: `T n id score id score ...`
+//!   `N`             gives `N memories words total_length`
+//!   anything else   gives `?`
+//! Arguments: `memory_index PORT WORKERS MAX_MEMORIES`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// The longest request line read; a longer one closes the connection.
+const MAX_LINE: usize = 16777216;
+/// The most memories one query returns.
+const MAX_K: u64 = 100;
+
+/// 16 × log2(x), to the nearest step of a 3-bit table: exact below 8, within about 1/16 above.
+fn log2_16(x: u64) -> u64
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    // 16 × log2 of 1 to 7, and of 1 + k/8 for k from 0 to 7
+    let small: [u64; 8] = [0, 0, 16, 25, 32, 37, 41, 45];
+    let fraction: [u64; 8] = [0, 3, 5, 8, 10, 12, 13, 15];
+    if x < 8 {
+        return small[x as usize];
+    }
+    // n = floor(log2 x), at least 3
+    let mut n: u64 = 0;
+    let mut y = x;
+    while y > 1 {
+        y = y / 2;
+        n = n.saturating_add(1);
+    }
+    let top = if n >= 3 && n < 64 { (x >> (n - 3)) % 8 } else { 0 };
+    n.saturating_mul(16).saturating_add(fraction[top as usize])
+}
+
+/// The words of `text`, lowercased.
+fn words(text: &[u8]) -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < text.len() {
+        let b = text[i];
+        let kept = if b >= b'A' && b <= b'Z' {
+            b + 32
+        } else if (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b >= 0x80 {
+            b
+        } else {
+            0
+        };
+        if kept != 0 {
+            word.push(kept);
+        } else if word.len() > 0 {
+            all.push(word);
+            word = Vec::new();
+        }
+        i += 1;
+    }
+    if word.len() > 0 {
+        all.push(word);
+    }
+    all
+}
+
+/// The memories, as postings: for each word, the memories it occurs in (in order) and how often.
+#[derive(Drop)]
+pub struct Index {
+    vocabulary: HashMap<Vec<u8>, usize>,
+    post_docs: Vec<Vec<u32>>,
+    post_tfs: Vec<Vec<u32>>,
+    /// The last memory each word was counted for, so a repeat adds to that posting
+    last_doc: Vec<u32>,
+    lengths: Vec<u32>,
+    total: u64,
+    max_memories: usize,
+    /// One score per memory, zero between queries
+    scratch: Vec<u64>,
+}
+
+impl Index {
+    /// Adds a memory and returns its id; `None` (nothing added) once MAX_MEMORIES are held.
+    pub fn add(&mut self, text: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let doc = self.lengths.len();
+        if doc >= self.max_memories || doc >= u32::MAX as usize {
+            return None;
+        }
+        let list = words(text);
+        for word in list {
+            let t = match self.vocabulary.get(&word) {
+                Some(&t) => t,
+                None => {
+                    let t = self.post_docs.len();
+                    self.post_docs.push(Vec::new());
+                    self.post_tfs.push(Vec::new());
+                    self.last_doc.push(u32::MAX);
+                    let _ = self.vocabulary.insert(word, t);
+                    t
+                }
+            };
+            if t >= self.post_docs.len() || t >= self.post_tfs.len() || t >= self.last_doc.len() {
+                continue;
+            }
+            if self.last_doc[t] == doc as u32 {
+                // A repeat in this memory: its posting is the last one
+                let n = self.post_tfs[t].len();
+                if n > 0 {
+                    self.post_tfs[t][n - 1] = self.post_tfs[t][n - 1].saturating_add(1);
+                }
+            } else {
+                self.post_docs[t].push(doc as u32);
+                self.post_tfs[t].push(1);
+                self.last_doc[t] = doc as u32;
+            }
+        }
+        let length = if text.len() <= u32::MAX as usize { text.len() as u32 } else { u32::MAX };
+        self.lengths.push(length);
+        self.total = self.total.saturating_add(length as u64);
+        Some(doc as u64)
+    }
+
+    /// The `k` best memories for the words of `query`, best first, as (id, score); only scores above 0.
+    pub fn query(&mut self, query: &[u8], k: usize) -> Vec<(u64, u64)>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let n = self.lengths.len();
+        while self.scratch.len() < n {
+            self.scratch.push(0);
+        }
+        let all = n as u64;
+        let total = if self.total == 0 { 1 } else { self.total };
+        // The query's distinct known words
+        let mut terms: Vec<usize> = Vec::new();
+        for word in words(query) {
+            if let Some(&t) = self.vocabulary.get(&word) {
+                if !contains(terms.as_slice(), t) {
+                    terms.push(t);
+                }
+            }
+        }
+        let mut touched: Vec<usize> = Vec::new();
+        let high = log2_16(all.saturating_mul(2).saturating_add(2));
+        for &t in terms.as_slice() {
+            if t >= self.post_docs.len() || t >= self.post_tfs.len() {
+                continue;
+            }
+            let docs = self.post_docs[t].as_slice();
+            let tfs = self.post_tfs[t].as_slice();
+            let df = docs.len() as u64;
+            let low = log2_16(df.saturating_mul(2).saturating_add(1));
+            if high <= low {
+                continue;
+            }
+            let idf = high - low;
+            let mut j: usize = 0;
+            while j < docs.len() && j < tfs.len() {
+                let d = docs[j] as usize;
+                let tf = tfs[j] as u64;
+                j += 1;
+                if d >= n || d >= self.scratch.len() || d >= self.lengths.len() {
+                    continue;
+                }
+                let length = self.lengths[d] as u64;
+                let norm = 300u64.saturating_add(length.saturating_mul(900).saturating_mul(all) / total);
+                let denominator = tf.saturating_mul(1000).saturating_add(norm);
+                if denominator == 0 {
+                    continue;
+                }
+                let part = tf.saturating_mul(2200).saturating_mul(1024) / denominator;
+                let contribution = idf.saturating_mul(part);
+                if contribution == 0 {
+                    continue;
+                }
+                if self.scratch[d] == 0 {
+                    touched.push(d);
+                }
+                self.scratch[d] = self.scratch[d].saturating_add(contribution);
+            }
+        }
+        // The best k of the touched memories: higher score first, then the earlier memory
+        let mut best: Vec<(u64, u64)> = Vec::new();
+        for &d in touched.as_slice() {
+            if d >= self.scratch.len() {
+                continue;
+            }
+            let score = self.scratch[d];
+            self.scratch[d] = 0;
+            let id = d as u64;
+            let mut at = best.len();
+            while at > 0 && better(score, id, best[at - 1].1, best[at - 1].0) {
+                at -= 1;
+            }
+            if at < k {
+                best.insert(at, (id, score));
+                if best.len() > k {
+                    let _ = best.pop();
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Whether score `a` of memory `a_id` ranks before score `b` of memory `b_id`.
+fn better(a: u64, a_id: u64, b: u64, b_id: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+{
+    a > b || (a == b && a_id < b_id)
+}
+
+/// Whether `list` holds `t`.
+fn contains(list: &[usize], t: usize) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i] == t {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// ---- the server ----
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Writes `n` in decimal.
+fn push_decimal(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// The part of `s` before its first space, and the part after that space (empty when there is none).
+fn cut(s: &[u8]) -> (&[u8], &[u8])
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < s.len() && s[i] != b' ' {
+        i += 1;
+    }
+    if i < s.len() {
+        let (word, after) = s.split_at(i);
+        (word, after.split_at(1).1)
+    } else {
+        (s, s.split_at(s.len()).1)
+    }
+}
+
+/// The reply to one request line.
+#[partial]
+fn answer(index: &Mutex<Index>, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if line.len() >= 2 && line[0] == b'A' && line[1] == b' ' {
+        match index.lock().add(line.split_at(2).1) {
+            Some(id) => {
+                out.push(b'I');
+                out.push(b' ');
+                push_decimal(&mut out, id);
+            }
+            None => out.push(b'F'),
+        }
+    } else if line.len() >= 2 && line[0] == b'Q' && line[1] == b' ' {
+        let (word, text) = cut(line.split_at(2).1);
+        match number(word) {
+            Some(k) if k >= 1 && k <= MAX_K => {
+                let best = index.lock().query(text, k as usize);
+                out.push(b'T');
+                out.push(b' ');
+                push_decimal(&mut out, best.len() as u64);
+                for &(id, score) in best.as_slice() {
+                    out.push(b' ');
+                    push_decimal(&mut out, id);
+                    out.push(b' ');
+                    push_decimal(&mut out, score);
+                }
+            }
+            _ => out.push(b'?'),
+        }
+    } else if line.len() == 1 && line[0] == b'N' {
+        let index = index.lock();
+        out.push(b'N');
+        out.push(b' ');
+        push_decimal(&mut out, index.lengths.len() as u64);
+        out.push(b' ');
+        push_decimal(&mut out, index.post_docs.len() as u64);
+        out.push(b' ');
+        push_decimal(&mut out, index.total);
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it or sends a line longer than `MAX_LINE`.
+#[unconfined]
+#[partial]
+fn serve(index: &Mutex<Index>, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(index, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else if pending_line.len() < MAX_LINE {
+                pending_line.push(b);
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, index: &Mutex<Index>)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(index, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// getrandom for the map's seed, starting threads, and the heap's) are stated here, not proved: std's call table
+/// has no row for starting a thread, so no limited function can start one.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() != 3 {
+        return 2;
+    }
+    let (Some(port), Some(workers), Some(max_memories)) =
+        (number(args[0].as_slice()), number(args[1].as_slice()), number(args[2].as_slice())) else {
+        return 2;
+    };
+    if port > 65535 || workers == 0 || workers > 256 || max_memories > 1073741824 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    let index = Arc::new(Mutex::new(Index {
+        vocabulary: HashMap::new(),
+        post_docs: Vec::new(),
+        post_tfs: Vec::new(),
+        last_doc: Vec::new(),
+        lengths: Vec::new(),
+        total: 0,
+        max_memories: max_memories as usize,
+        scratch: Vec::new(),
+    }));
+    // The other workers on threads of their own and the last one on this thread; none of them returns, so the
+    // index is never dropped
+    let mut w = 1;
+    while w < workers {
+        let (index, listener) = (index.clone(), listener.clone());
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, &index);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, &index);
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

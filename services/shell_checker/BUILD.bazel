@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The shell checker: no input can crash it, its work on a command always ends, and it only reads and writes.
+# `bazel build //services/shell_checker` succeeds only when every proof checks.
+rattle_binary(
+    name = "shell_checker",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

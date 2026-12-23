@@ -1,0 +1,35 @@
+[
+  {
+    "what": "an extra system call: a socket opened before each file",
+    "expect": "in open_below",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    let path = c_path(rel);\n    if !is_c_string(path.as_slice()) {\n        return -2;\n    }\n    if what == READ {\n",
+        "new": "    let path = c_path(rel);\n    if !is_c_string(path.as_slice()) {\n        return -2;\n    }\n    let _ = linux::socket(2, 1, 0);\n    if what == READ {\n"
+      }
+    ]
+  },
+  {
+    "what": "a read opened with plain openat, which does not stay beneath the root",
+    "expect": "in open_below",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        linux::openat2(root_fd, path.as_slice(), &HOW_READ, 24)\n",
+        "new": "        linux::openat(root_fd, path.as_slice(), 0, 0)\n"
+      }
+    ]
+  },
+  {
+    "what": "the last-name split looks at the byte after the cut, one past the end at the start",
+    "expect": "in split_last",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while cut > 0 && rel[cut - 1] != b'/' {\n",
+        "new": "    while cut > 0 && rel[cut] != b'/' {\n"
+      }
+    ]
+  }
+]

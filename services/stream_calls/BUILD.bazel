@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The streaming parser: no text can crash it, its work on a byte always ends, and it only reads and writes.
+# `bazel build //services/stream_calls` succeeds only when every proof checks.
+rattle_binary(
+    name = "stream_calls",
+    o3 = True,
+    deps = [
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,433 @@
+//! The incremental tokenizer and budgeter: Qwen3.5's tokenizer (the shared `bpe` crate) behind a
+//! request loop on standard input, so an agent can count and encode its prompt without tokenizing the whole
+//! transcript again on every turn.
+//!
+//! An agent's transcript only grows. For each conversation (a session) the service keeps only how many ids are
+//! final, and the text after them with that text's ids. Every added token (`<|im_start|>`, `<|im_end|>` and the
+//! rest) closes a stretch of text whose ids no later text can change, so an append encodes only the text since the
+//! last added token. The reply says how many of the ids sent before still stand, and gives the ones after them.
+//!
+//! What the verdict claims: the tokenizer and the request handling are total (every request gets an answer, and
+//! nothing panics), and `main`'s only system calls are reads (standard input and the table file on descriptor 3),
+//! writes to standard output, and the heap's own. That the ids equal Hugging Face's, for whole texts and after
+//! every append, is tested (`bench/tokenizer/tok_bench.py`).
+//!
+//! The protocol: each request is an 8-byte little-endian length and the request, one letter and its body:
+//! - `E`: one flag byte (1 splits out added tokens, as Hugging Face's `encode` does; 0 encodes the text as plain
+//!   text, as a chat renderer needs for message content), then the text. Reply `I`, the id count, then the ids.
+//! - `N`: the same body. Reply `C` and the id count.
+//! - `D`: ids. Reply `S`, the byte count, then the bytes.
+//! - `A`: a session key (8 bytes), then text to append (a new key starts a session). Reply `A`, how many of the
+//!   session's ids still stand, how many new ids follow, the new ids, then the session's id count.
+//! - `F`: a session key. Reply `F`, after the session is gone.
+//! Numbers in replies are 8 bytes and ids 4 bytes, least significant first. A request that cannot be answered gets
+//! `X` and one reason byte (1: not UTF-8, 2: not a request, 3: an id that is no token, 4: too many sessions); an
+//! append that is refused leaves its session as it was. Every reply is framed by its 8-byte length. A request
+//! length past the cap gets the framed reply `B`, and the service stops.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use bpe::Tables;
+use std::collections::HashMap;
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const TABLES: u32 = 3;
+
+// Reasons for an `X` reply
+const NOT_UTF8: u8 = 1;
+const NOT_REQUEST: u8 = 2;
+const UNKNOWN_ID: u8 = 3;
+const TOO_MANY: u8 = 4;
+
+/// At most this many sessions at once.
+const MAX_SESSIONS: usize = 4096;
+/// A request longer than this breaks the stream (256 MiB).
+const MAX_REQUEST: u64 = 268435456;
+
+/// One conversation: how many of its ids are final, and the text after them with that text's ids.
+struct Session {
+    before: usize,
+    tail: Vec<u8>,
+    tail_ids: Vec<u32>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+// ---- writing replies ----
+
+/// Appends `n` as 8 bytes, least significant first.
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k = k.saturating_add(1);
+    }
+}
+
+/// Appends `n` as 4 bytes, least significant first.
+fn push_u32(out: &mut Vec<u8>, n: u32)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 4 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k = k.saturating_add(1);
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+/// Appends the ids of `ids` from `from` on.
+fn push_ids_from(out: &mut Vec<u8>, ids: &[u32], from: usize)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut j = from;
+    while j < ids.len() {
+        push_u32(out, ids[j]);
+        j = j.saturating_add(1);
+    }
+}
+
+fn refuse(reply: &mut Vec<u8>, reason: u8)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    reply.push(b'X');
+    reply.push(reason);
+}
+
+// ---- reading requests ----
+
+/// The 8-byte little-endian number at the front of `bytes`, or `None` when there are fewer than 8 bytes.
+fn read_u64(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if bytes.len() < 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// The ids in `body`, 4 bytes each, least significant first, or `None` when its length is not a multiple of 4.
+fn ids_of(body: &[u8]) -> Option<Vec<u32>>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if body.len() % 4 != 0 {
+        return None;
+    }
+    let mut ids: Vec<u32> = Vec::new();
+    let mut at: usize = 0;
+    while at < body.len() && body.len() - at >= 4 {
+        let b0 = body[at] as u32;
+        let b1 = body[at + 1] as u32;
+        let b2 = body[at + 2] as u32;
+        let b3 = body[at + 3] as u32;
+        ids.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        at = at.saturating_add(4);
+    }
+    Some(ids)
+}
+
+// ---- answering ----
+
+/// Encodes a text (`E`), or only counts its ids (`N`).
+fn encode_reply(t: &Tables, body: &[u8], count_only: bool, reply: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if body.len() == 0 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let with_added = body[0] != 0;
+    let (_, text) = body.split_at(1);
+    let mut ids: Vec<u32> = Vec::new();
+    let Some(_) = bpe::encode(t, text, with_added, &mut ids) else {
+        refuse(reply, NOT_UTF8);
+        return;
+    };
+    if count_only {
+        reply.push(b'C');
+        push_u64(reply, ids.len() as u64);
+    } else {
+        reply.push(b'I');
+        push_u64(reply, ids.len() as u64);
+        push_ids_from(reply, ids.as_slice(), 0);
+    }
+}
+
+/// Decodes ids back to bytes (`D`).
+fn decode_reply(t: &Tables, body: &[u8], reply: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let Some(ids) = ids_of(body) else {
+        refuse(reply, NOT_REQUEST);
+        return;
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    if !bpe::decode(t, ids.as_slice(), &mut bytes) {
+        refuse(reply, UNKNOWN_ID);
+        return;
+    }
+    reply.push(b'S');
+    push_u64(reply, bytes.len() as u64);
+    push_bytes(reply, bytes.as_slice());
+}
+
+/// Appends text to a session (`A`). Only the text since the last added token is encoded again; the reply keeps the
+/// ids that are still the same and sends the rest.
+fn append_reply(t: &Tables, sessions: &mut HashMap<u64, Session>, body: &[u8], reply: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if body.len() < 8 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let (head, text) = body.split_at(8);
+    let Some(key) = read_u64(head) else {
+        refuse(reply, NOT_REQUEST);
+        return;
+    };
+    let mut s = match sessions.remove(&key) {
+        Some(s) => s,
+        None => {
+            if sessions.len() >= MAX_SESSIONS {
+                refuse(reply, TOO_MANY);
+                return;
+            }
+            Session { before: 0, tail: Vec::new(), tail_ids: Vec::new() }
+        }
+    };
+    // The text since the last added token, then the new text
+    let mut text_now: Vec<u8> = Vec::new();
+    push_bytes(&mut text_now, s.tail.as_slice());
+    push_bytes(&mut text_now, text);
+    let mut ids: Vec<u32> = Vec::new();
+    let Some((end, end_ids)) = bpe::encode(t, text_now.as_slice(), true, &mut ids) else {
+        let _ = sessions.insert(key, s);
+        refuse(reply, NOT_UTF8);
+        return;
+    };
+    // How many of the tail's ids are still the same
+    let mut keep: usize = 0;
+    while keep < ids.len() && keep < s.tail_ids.len() && ids[keep] == s.tail_ids[keep] {
+        keep = keep.saturating_add(1);
+    }
+    let fresh = if ids.len() >= keep { ids.len() - keep } else { 0 };
+    reply.push(b'A');
+    push_u64(reply, s.before.saturating_add(keep) as u64);
+    push_u64(reply, fresh as u64);
+    push_ids_from(reply, ids.as_slice(), keep);
+    push_u64(reply, s.before.saturating_add(ids.len()) as u64);
+    // Everything up to the last added token is final from now on
+    if end > 0 && end <= text_now.len() && end_ids <= ids.len() {
+        let (_, rest_text) = text_now.split_at(end);
+        let (_, rest_ids) = ids.split_at(end_ids);
+        let mut tail: Vec<u8> = Vec::new();
+        push_bytes(&mut tail, rest_text);
+        let mut tail_ids: Vec<u32> = Vec::new();
+        for &id in rest_ids {
+            tail_ids.push(id);
+        }
+        s.before = s.before.saturating_add(end_ids);
+        s.tail = tail;
+        s.tail_ids = tail_ids;
+    } else {
+        s.tail = text_now;
+        s.tail_ids = ids;
+    }
+    let _ = sessions.insert(key, s);
+}
+
+/// Ends a session (`F`).
+fn free_reply(sessions: &mut HashMap<u64, Session>, body: &[u8], reply: &mut Vec<u8>)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if body.len() != 8 {
+        refuse(reply, NOT_REQUEST);
+        return;
+    }
+    let Some(key) = read_u64(body) else {
+        refuse(reply, NOT_REQUEST);
+        return;
+    };
+    let _ = sessions.remove(&key);
+    reply.push(b'F');
+}
+
+/// The reply to one request.
+fn reply_to(t: &Tables, sessions: &mut HashMap<u64, Session>, request: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut reply: Vec<u8> = Vec::new();
+    if request.len() == 0 {
+        refuse(&mut reply, NOT_REQUEST);
+        return reply;
+    }
+    let code = request[0];
+    let (_, body) = request.split_at(1);
+    if code == b'E' {
+        encode_reply(t, body, false, &mut reply);
+    } else if code == b'N' {
+        encode_reply(t, body, true, &mut reply);
+    } else if code == b'D' {
+        decode_reply(t, body, &mut reply);
+    } else if code == b'A' {
+        append_reply(t, sessions, body, &mut reply);
+    } else if code == b'F' {
+        free_reply(sessions, body, &mut reply);
+    } else {
+        refuse(&mut reply, NOT_REQUEST);
+    }
+    reply
+}
+
+/// Answers every complete request at the front of `pending`. Gives the framed replies, how many bytes of `pending`
+/// they used, and whether the stream is broken (a request length past the cap).
+fn answer_ready(t: &Tables, sessions: &mut HashMap<u64, Session>, pending: &[u8]) -> (Vec<u8>, usize, bool)
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut replies: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    while at < pending.len() && pending.len() - at >= 8 {
+        let (_, rest) = pending.split_at(at);
+        let (header, body) = rest.split_at(8);
+        let Some(len64) = read_u64(header) else {
+            return (replies, at, true);
+        };
+        if len64 > MAX_REQUEST {
+            return (replies, at, true);
+        }
+        let len = len64 as usize;
+        if len > body.len() {
+            break;
+        }
+        let (record, _) = body.split_at(len);
+        let reply = reply_to(t, sessions, record);
+        push_u64(&mut replies, reply.len() as u64);
+        push_bytes(&mut replies, reply.as_slice());
+        at = at.saturating_add(8).saturating_add(len);
+    }
+    (replies, at, false)
+}
+
+/// The bytes of `pending` from `used` on.
+fn rest_of(pending: &[u8], used: usize) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest: Vec<u8> = Vec::new();
+    if used <= pending.len() {
+        let (_, tail) = pending.split_at(used);
+        push_bytes(&mut rest, tail);
+    }
+    rest
+}
+
+// ---- input and output ----
+
+/// The table file on descriptor 3, read whole.
+#[unconfined]
+#[partial]
+fn read_tables() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(TABLES, &mut buffer)?;
+        if count == 0 {
+            return Ok(data);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            data.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let data = match read_tables() {
+        Ok(bytes) => bytes,
+        Err(_) => return 3,
+    };
+    let Some(t) = bpe::load(data) else {
+        return 3;
+    };
+    let mut sessions: HashMap<u64, Session> = HashMap::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(c) => c,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            return if pending.len() == 0 { 0 } else { 1 };
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            pending.push(b);
+        }
+        let (replies, used, broken) = answer_ready(&t, &mut sessions, pending.as_slice());
+        if write_all(replies.as_slice()).is_err() {
+            return 2;
+        }
+        if broken {
+            let mut last: Vec<u8> = Vec::new();
+            push_u64(&mut last, 1);
+            last.push(b'B');
+            let _ = write_all(last.as_slice());
+            return 1;
+        }
+        // Only answered requests leave; an unfinished one stays in place, so a long request is never copied per read
+        if used > 0 {
+            pending = rest_of(pending.as_slice(), used);
+        }
+    }
+}

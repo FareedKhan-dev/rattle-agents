@@ -1,0 +1,70 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.dispatcher.crate.given use
+    acyclic-given, all_placed-given, equal-given, find-given, has_newline-given, parse_batch-given, serve-given,
+    wait_state-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub equal {𝓁} : equal-given {𝓁, _}
+equal = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub has_newline {𝓁} : has_newline-given {𝓁, _}
+has_newline = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub find {𝓁} : find-given {𝓁, _}
+find = record {
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.ids - now.j;
+}
+
+-- At most 64 calls and 64 dependencies a call are read.
+abbrev pub parse_batch {𝓁} : parse_batch-given {𝓁, _}
+parse_batch = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. 65 - now.k;
+  loop-d = λ now. ⊤;
+  loop-d-measure = λ now. 65 - now.d;
+  loop-waits = λ now. ⊤;
+  loop-name = λ now. ⊤;
+}
+
+abbrev pub acyclic {𝓁} : acyclic-given {𝓁, _}
+acyclic = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+  loop-round = λ now. ⊤;
+  loop-round-measure = λ now. now.n - now.round;
+  loop-c = λ now. ⊤;
+  loop-c-measure = λ now. now.n - now.c;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.placed - now.k;
+}
+
+abbrev pub all_placed {𝓁} : all_placed-given {𝓁, _}
+all_placed = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.waits - now.i;
+}
+
+abbrev pub wait_state {𝓁} : wait_state-given {𝓁, _}
+wait_state = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.waits - now.i;
+}
+
+abbrev pub serve {𝓁} : serve-given {𝓁, _}
+serve = record {
+  loop-stream = λ now. length now.buffer ≡ 65536;
+  loop-b = λ now. length now.buffer ≡ 65536;
+}

@@ -1,0 +1,57 @@
+[
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "the page reader trusts each step to move forward, so a step that stays put would read forever",
+    "expect": "in read_page",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        i = if next > i { next } else { i.saturating_add(1) };\n",
+        "new": "        i = next;\n"
+      }
+    ]
+  },
+  {
+    "what": "the pattern match checks the start but not the room left, so it reads past the page's end",
+    "expect": "in at",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    if i > s.len() || s.len() - i < pat.len() {\n",
+        "new": "    if i > s.len() {\n"
+      }
+    ]
+  },
+  {
+    "what": "the open-element stack accepts one element too many and writes past its 512 slots",
+    "expect": "in open",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    if d < MAX_OPEN {\n",
+        "new": "    if d <= MAX_OPEN {\n"
+      }
+    ]
+  },
+  {
+    "what": "the attribute scan trusts the quoted value's end to lie ahead",
+    "expect": "in read_tag",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "            j = if next > j { next } else { j.saturating_add(1) };\n",
+        "new": "            j = next;\n"
+      }
+    ]
+  }
+]

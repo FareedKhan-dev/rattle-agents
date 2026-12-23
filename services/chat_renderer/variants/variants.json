@@ -1,0 +1,46 @@
+[
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "trim's step back over continuation bytes without its lower bound",
+    "expect": "answer trim",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        while k > start && s[k] >= 0x80 && s[k] < 0xC0 {\n",
+        "new": "        while s[k] >= 0x80 && s[k] < 0xC0 {\n"
+      }
+    ]
+  },
+  {
+    "what": "a nested value written at the same depth, so nesting has no bound",
+    "expect": "in push_python",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        push_python(out, text, nodes, child, depth + 1);\n",
+        "new": "        push_python(out, text, nodes, child, depth);\n"
+      }
+    ]
+  },
+  {
+    "what": "the scan for the last user query that never steps back",
+    "expect": "in last_query",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while k > 0 {\n        k -= 1;\n        let role = role_of(",
+        "new": "    while k > 0 {\n        let role = role_of("
+      }
+    ]
+  }
+]

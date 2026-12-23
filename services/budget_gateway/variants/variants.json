@@ -1,0 +1,36 @@
+[
+  {
+    "what": "reserving without checking the cap",
+    "expect": "in impl-Budget-try_reserve",
+    "edits": [{"file": "src/main.rt", "old": "        if amount > self.cap - used {\n            return false;\n        }\n", "new": ""}]
+  },
+  {
+    "what": "settling that charges the full cost",
+    "expect": "in impl-Budget-settle",
+    "edits": [{"file": "src/main.rt", "old": "        let charged = if cost < held { cost } else { held };\n",
+               "new": "        let charged = cost;\n"}]
+  },
+  {
+    "what": "settling that never releases the reservation",
+    "expect": "in impl-Budget-settle",
+    "edits": [{"file": "src/main.rt", "old": "        self.reserved = self.reserved - held;\n", "new": ""}]
+  },
+  {
+    "what": "an extra system call while serving: a debug write",
+    "expect": "in serve",
+    "edits": [{"file": "src/main.rt", "old": "    let mut buffer = [0u8; 4096];\n",
+               "new": "    let mut buffer = [0u8; 4096];\n    let _ = std::io::write(1, b\"serving\\n\");\n"}]
+  },
+  {
+    "what": "an extra call while serving: reading the clock",
+    "expect": "in serve",
+    "edits": [{"file": "src/main.rt", "old": "    let mut buffer = [0u8; 4096];\n",
+               "new": "    let mut buffer = [0u8; 4096];\n    let _started = std::time::Instant::now();\n"}]
+  },
+  {
+    "what": "harmless: a larger reply line buffer",
+    "expect": "",
+    "edits": [{"file": "src/main.rt", "old": "    let mut pending_line: Vec<u8> = Vec::new();\n",
+               "new": "    let mut pending_line: Vec<u8> = Vec::with_capacity(64);\n"}]
+  }
+]

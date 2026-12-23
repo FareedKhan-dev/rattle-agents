@@ -1,0 +1,4 @@
+-- The dispatcher states its promises in its code: a total batch reader and each worker's limit. That each
+-- call is sent once, after the calls it waits for, is tested, not proved.
+
+from Prim.Native.Nat use ℕ

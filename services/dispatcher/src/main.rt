@@ -1,0 +1,576 @@
+//! The parallel tool-call dispatcher: an agent hands it one step's tool calls, with which call waits
+//! for which; it sends each call to its tool server once the calls it waits for have answered, every ready call
+//! before reading any reply, so independent tools run at the same time, and returns all the replies. It runs no
+//! tool itself: tools are servers on 127.0.0.1 that answer one line per line (a shell runner, a file server,
+//! a search tool), so nothing it does can start a program.
+//!
+//! What the verdict claims:
+//! - nothing panics, on any line (that every line gets an answer is tested);
+//! - each worker's whole loop makes only socket and heap calls: accept4, read, sendto and close with the agents,
+//!   socket, connect and setsockopt (the read timeout) with the tool servers. No file is opened and no program is
+//!   started. `main`'s own setup calls are stated, not proved.
+//! That each call is sent once, only after every call it waits for has answered, and that a batch with an unknown
+//! dependency or a cycle sends nothing, is tested, not proved.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `B [{"id": "a", "port": 9001, "line": "...", "after": ["b"]}, ...]`
+//!     runs a batch of at most 64 calls (`after` is optional). The reply is one line,
+//!     `{"results":[{"id":"a","reply":"..."}, ...]}`, in the batch's order; a call that could not run has `"error"`
+//!     instead of `"reply"`: "connect", "send", "no reply" (closed, timed out or longer than 16 MiB), "not UTF-8"
+//!     or "dependency failed".
+//!   a batch that is not such JSON, or has a repeated id, an unknown dependency, a cycle or a `line` holding a
+//!   newline, gives `?` and sends nothing; any other line gives `?`
+//! Arguments: `dispatcher PORT WORKERS TIMEOUT_SECONDS` (0: no read timeout).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use json::{NO_NODE, NODE_ARRAY, NODE_OBJECT, NODE_STRING};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The longest request line read; a longer one closes the connection.
+const MAX_LINE: usize = 16777216;
+/// The most calls in one batch.
+const MAX_CALLS: usize = 64;
+/// The longest reply read from a tool.
+const MAX_REPLY: usize = 16777216;
+
+/// A batch's calls, by index: ids, ports, request lines and the indices each waits for.
+type Calls = (Vec<Vec<u8>>, Vec<u16>, Vec<Vec<u8>>, Vec<Vec<usize>>);
+
+/// The string node's bytes, or `None` for a node that is not a string.
+fn string_of(doc: &json::Doc, body: &[u8], k: usize) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if k >= doc.nodes.len() || doc.nodes[k].kind != NODE_STRING {
+        return None;
+    }
+    Some(json::string(body, doc.nodes[k]))
+}
+
+/// Whether two byte strings are equal.
+fn equal(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `s` holds a newline or a carriage return.
+fn has_newline(s: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'\n' || s[i] == b'\r' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The index of `id` in `ids`, or `ids.len()`.
+fn find(ids: &[Vec<u8>], id: &[u8]) -> usize
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut j: usize = 0;
+    while j < ids.len() {
+        if equal(ids[j].as_slice(), id) {
+            return j;
+        }
+        j += 1;
+    }
+    ids.len()
+}
+
+/// The calls of a batch's JSON, with dependencies as indices; `None` for anything the protocol refuses.
+fn parse_batch(body: &[u8]) -> Option<Calls>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let doc = match json::parse(body) {
+        Some(d) => d,
+        None => return None,
+    };
+    // The document is used through its nodes here, so dropping it drops the node vector
+    if doc.nodes.len() == 0 || doc.nodes[0].kind != NODE_ARRAY {
+        return None;
+    }
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    let mut ports: Vec<u16> = Vec::new();
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut names: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut k: usize = 0;
+    while k <= MAX_CALLS {
+        let call = json::element(&doc, 0, k);
+        if call == NO_NODE {
+            break;
+        }
+        if k == MAX_CALLS || call >= doc.nodes.len() || doc.nodes[call].kind != NODE_OBJECT {
+            return None;
+        }
+        let id = string_of(&doc, body, json::member(&doc, body, call, b"id"))?;
+        let line = string_of(&doc, body, json::member(&doc, body, call, b"line"))?;
+        let port_node = json::member(&doc, body, call, b"port");
+        if port_node >= doc.nodes.len() || has_newline(line.as_slice()) || find(ids.as_slice(), id.as_slice()) < ids.len() {
+            return None;
+        }
+        let port = json::unsigned(body, doc.nodes[port_node])?;
+        if port == 0 || port > 65535 {
+            return None;
+        }
+        // The ids this call waits for
+        let mut waits: Vec<Vec<u8>> = Vec::new();
+        let after = json::member(&doc, body, call, b"after");
+        if after != NO_NODE {
+            if after >= doc.nodes.len() || doc.nodes[after].kind != NODE_ARRAY {
+                return None;
+            }
+            let mut d: usize = 0;
+            while d <= MAX_CALLS {
+                let node = json::element(&doc, after, d);
+                if node == NO_NODE {
+                    break;
+                }
+                if d == MAX_CALLS {
+                    return None;
+                }
+                waits.push(string_of(&doc, body, node)?);
+                d += 1;
+            }
+        }
+        ids.push(id);
+        ports.push(port as u16);
+        lines.push(line);
+        names.push(waits);
+        k += 1;
+    }
+    // Dependencies by index; an unknown one refuses the batch
+    let mut after_index: Vec<Vec<usize>> = Vec::new();
+    for waits in names.as_slice() {
+        let mut found: Vec<usize> = Vec::new();
+        for name in waits.as_slice() {
+            let j = find(ids.as_slice(), name.as_slice());
+            if j >= ids.len() {
+                return None;
+            }
+            found.push(j);
+        }
+        after_index.push(found);
+    }
+    if !acyclic(after_index.as_slice()) {
+        return None;
+    }
+    Some((ids, ports, lines, after_index))
+}
+
+/// Whether the calls can all be placed in rounds, each after the calls it waits for (no cycle).
+fn acyclic(after: &[Vec<usize>]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let n = after.len();
+    let mut placed: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        placed.push(false);
+        i += 1;
+    }
+    // n rounds place every call of an acyclic batch: each round places at least the next level
+    let mut round: usize = 0;
+    while round < n {
+        let mut c: usize = 0;
+        while c < n && c < placed.len() {
+            if !placed[c] && all_placed(after[c].as_slice(), placed.as_slice()) {
+                placed[c] = true;
+            }
+            c += 1;
+        }
+        round += 1;
+    }
+    let mut k: usize = 0;
+    while k < placed.len() {
+        if !placed[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether every index in `waits` is placed (an index out of range is not).
+fn all_placed(waits: &[usize], placed: &[bool]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < waits.len() {
+        let j = waits[i];
+        if j >= placed.len() || !placed[j] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ---- running a batch ----
+
+const ANSWERED: u8 = 1;
+const ERR_CONNECT: u8 = 2;
+const ERR_SEND: u8 = 3;
+const ERR_NO_REPLY: u8 = 4;
+const ERR_UTF8: u8 = 5;
+const ERR_DEPENDENCY: u8 = 6;
+
+/// The error text of a call's state.
+fn error_text(state: u8) -> &'static [u8]
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    match state {
+        ERR_CONNECT => b"connect",
+        ERR_SEND => b"send",
+        ERR_NO_REPLY => b"no reply",
+        ERR_UTF8 => b"not UTF-8",
+        _ => b"dependency failed",
+    }
+}
+
+/// Whether the calls in `waits` have all answered (1), one has failed (2), or some still wait (0).
+fn wait_state(waits: &[usize], state: &[u8]) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending = false;
+    let mut i: usize = 0;
+    while i < waits.len() {
+        let j = waits[i];
+        if j >= state.len() || state[j] >= ERR_CONNECT {
+            return 2;
+        }
+        if state[j] == 0 {
+            pending = true;
+        }
+        i += 1;
+    }
+    if pending { 0 } else { 1 }
+}
+
+/// Opens a connection to the tool server on `port`, sets its read timeout, and sends `line` with a newline.
+#[unconfined]
+#[partial]
+fn send(port: u16, line: &[u8], timeout: u64) -> Result<TcpStream, u8>
+    spec { λ run. limited_to (λ _ _ _ _. call_named "socket" ∪ call_named "connect" ∪ call_named "setsockopt_rcvtimeo" ∪ call_named "sendto" ∪ call_named "read" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut stream = match TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))) {
+        Ok(s) => s,
+        Err(_) => return Err(ERR_CONNECT),
+    };
+    if timeout > 0 && stream.set_read_timeout(Some(Duration::from_secs(timeout))).is_err() {
+        return Err(ERR_CONNECT);
+    }
+    let mut message = Vec::new();
+    for &b in line {
+        message.push(b);
+    }
+    message.push(b'\n');
+    if stream.write_all(message.as_slice()).is_err() {
+        return Err(ERR_SEND);
+    }
+    Ok(stream)
+}
+
+/// Reads one reply line (without its newline); `None` when the server closes, times out or passes MAX_REPLY.
+#[unconfined]
+#[partial]
+fn read_reply(stream: &mut TcpStream) -> Option<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut reply = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                return Some(reply);
+            }
+            if reply.len() >= MAX_REPLY {
+                return None;
+            }
+            reply.push(b);
+        }
+    }
+}
+
+/// Runs a batch in rounds: every call whose dependencies have answered is sent, then every reply read. Gives the
+/// JSON reply line.
+#[unconfined]
+#[partial]
+fn run_batch(calls: Calls, timeout: u64) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. call_named "socket" ∪ call_named "connect" ∪ call_named "setsockopt_rcvtimeo" ∪ call_named "sendto" ∪ call_named "read" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let (ids, ports, lines, after) = calls;
+    let n = ids.len();
+    let mut state: Vec<u8> = Vec::new();
+    let mut replies: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        state.push(0);
+        replies.push(Vec::new());
+        i += 1;
+    }
+    loop {
+        // The calls ready to send; a call waiting for a failed one fails too
+        let mut ready: Vec<usize> = Vec::new();
+        let mut changed = false;
+        let mut c: usize = 0;
+        while c < n && c < state.len() && c < after.len() {
+            if state[c] == 0 {
+                let w = wait_state(after[c].as_slice(), state.as_slice());
+                if w == 2 {
+                    state[c] = ERR_DEPENDENCY;
+                    changed = true;
+                } else if w == 1 {
+                    ready.push(c);
+                }
+            }
+            c += 1;
+        }
+        if ready.len() == 0 {
+            if changed {
+                continue;
+            }
+            break;
+        }
+        // Send every ready call before reading any reply, so the tools run at once
+        let mut streams: Vec<Option<TcpStream>> = Vec::new();
+        for &c in ready.as_slice() {
+            if c < ports.len() && c < lines.len() && c < state.len() {
+                match send(ports[c], lines[c].as_slice(), timeout) {
+                    Ok(stream) => streams.push(Some(stream)),
+                    Err(code) => {
+                        state[c] = code;
+                        streams.push(None);
+                    }
+                }
+            } else {
+                if c < state.len() {
+                    state[c] = ERR_SEND;
+                }
+                streams.push(None);
+            }
+        }
+        let mut k: usize = 0;
+        while k < ready.len() && k < streams.len() {
+            let c = ready[k];
+            if let Some(stream) = streams[k].as_mut() {
+                let got = read_reply(stream);
+                if c < state.len() && c < replies.len() {
+                    match got {
+                        Some(reply) => {
+                            if json::is_utf8(reply.as_slice()) {
+                                state[c] = ANSWERED;
+                                replies[c] = reply;
+                            } else {
+                                state[c] = ERR_UTF8;
+                            }
+                        }
+                        None => state[c] = ERR_NO_REPLY,
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    // The reply line, in the batch's order
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"{\"results\":[");
+    let mut j: usize = 0;
+    while j < n && j < ids.len() && j < state.len() && j < replies.len() {
+        if j > 0 {
+            out.push(b',');
+        }
+        push_bytes(&mut out, b"{\"id\":");
+        json::push_string(&mut out, ids[j].as_slice());
+        if state[j] == ANSWERED {
+            push_bytes(&mut out, b",\"reply\":");
+            json::push_string(&mut out, replies[j].as_slice());
+        } else {
+            push_bytes(&mut out, b",\"error\":");
+            json::push_string(&mut out, error_text(state[j]));
+        }
+        out.push(b'}');
+        j += 1;
+    }
+    push_bytes(&mut out, b"]}");
+    out
+}
+
+/// Appends `bytes`.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+// ---- the server ----
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// The reply to one request line.
+#[unconfined]
+#[partial]
+fn answer(timeout: u64, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. call_named "socket" ∪ call_named "connect" ∪ call_named "setsockopt_rcvtimeo" ∪ call_named "sendto" ∪ call_named "read" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if line.len() >= 2 && line[0] == b'B' && line[1] == b' ' {
+        match parse_batch(line.split_at(2).1) {
+            Some(calls) => out = run_batch(calls, timeout),
+            None => out.push(b'?'),
+        }
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it or sends a line longer than `MAX_LINE`.
+#[unconfined]
+#[partial]
+fn serve(timeout: u64, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ call_named "socket" ∪ call_named "connect" ∪ call_named "setsockopt_rcvtimeo" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(timeout, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else if pending_line.len() < MAX_LINE {
+                pending_line.push(b);
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, timeout: u64)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ call_named "socket" ∪ call_named "connect" ∪ call_named "setsockopt_rcvtimeo" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(timeout, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// starting threads, and the heap's) are stated here, not proved: std's call table has no row for starting a
+/// thread, so no limited function can start one.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() != 3 {
+        return 2;
+    }
+    let (Some(port), Some(workers), Some(timeout)) =
+        (number(args[0].as_slice()), number(args[1].as_slice()), number(args[2].as_slice())) else {
+        return 2;
+    };
+    if port > 65535 || workers == 0 || workers > 256 || timeout > 86400 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    // The other workers on threads of their own and the last one on this thread; none of them returns
+    let mut w = 1;
+    while w < workers {
+        let listener = listener.clone();
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ call_named "socket" ∪ call_named "connect" ∪ call_named "setsockopt_rcvtimeo" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, timeout);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, timeout);
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

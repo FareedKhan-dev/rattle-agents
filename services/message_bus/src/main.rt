@@ -1,0 +1,405 @@
+//! The multi-agent message bus: agents publish to numbered channels and read from any position, so
+//! a slow or absent reader loses nothing (Redis pub/sub drops a subscriber's messages once its buffer fills).
+//!
+//! What the verdict claims:
+//! - a channel's count of acknowledged messages always equals its log's length (`Channel`'s invariant). No code
+//!   removes or reorders a log, so a read from `seq` returns the messages published as `seq`, `seq + 1`, ... in
+//!   order: that part is tested, not proved;
+//! - the stored bytes never pass the cap set at start (`Usage`'s invariant); a publish over it is refused with
+//!   `F`, never dropped silently;
+//! - nothing panics, on any line and under any schedule of the workers that share the bus behind one lock (that
+//!   every line gets an answer is tested);
+//! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
+//!   opened. `main`'s own setup calls are stated, not proved.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `P channel message`    publishes the rest of the line: `S seq`, or `F` over the cap
+//!   `R channel from max`   reads up to `max` messages (at most 4096) from `from`: `M first count`, then one line
+//!                          per message
+//!   `N channel`            gives `N count bytes`, the channel's message count and the bus's stored bytes
+//!   anything else          gives `?`
+//! Arguments: `message_bus PORT WORKERS CHANNELS MAX_BYTES`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// The longest request line read; a longer one closes the connection.
+const MAX_LINE: usize = 16777216;
+/// The most messages one read returns.
+const MAX_READ: u64 = 4096;
+
+/// Bytes held against the cap. Verified code keeps `within` true for every `Usage` that exists.
+#[derive(Clone, Copy)]
+pub struct Usage {
+    bytes: u64,
+    max: u64,
+    ghost within: { bytes ≤ max },
+}
+
+impl Usage {
+    pub fn new(max: u64) -> Usage
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        Usage { bytes: 0, max }
+    }
+
+    /// Takes `size` more bytes if they fit under the cap, and says whether it did. A refusal changes nothing.
+    pub fn try_take(&mut self, size: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        if size > self.max - self.bytes {
+            return false;
+        }
+        self.bytes = self.bytes + size;
+        true
+    }
+}
+
+/// One channel's log. Verified code keeps `dense` true: the count of acknowledged messages is the log's length,
+/// so sequence number `s` always names `log[s]`.
+#[derive(Drop)]
+pub struct Channel {
+    log: Vec<Vec<u8>>,
+    count: u64,
+    ghost dense: { length log ≡ count },
+}
+
+impl Channel {
+    pub fn new() -> Channel
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        Channel { log: Vec::new(), count: 0 }
+    }
+
+    /// Appends `message` and returns its sequence number; `None` (nothing stored) once the count is full.
+    pub fn append(&mut self, message: Vec<u8>) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let seq = self.count;
+        if seq == u64::MAX {
+            return None;
+        }
+        self.log.push(message);
+        self.count = seq + 1;
+        Some(seq)
+    }
+
+    /// Writes up to `max` messages from sequence number `from`, one per line, and returns how many it wrote.
+    pub fn read_into(&self, out: &mut Vec<u8>, from: u64, max: u64) -> u64
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let log = self.log.as_slice();
+        let mut written: u64 = 0;
+        let mut at = from;
+        while written < max && at < self.count && at < log.len() as u64 {
+            for &b in log[at as usize].as_slice() {
+                out.push(b);
+            }
+            out.push(b'\n');
+            written += 1;
+            at += 1;
+        }
+        written
+    }
+}
+
+/// Every channel, and the bytes they hold. It lives behind one lock.
+#[derive(Drop)]
+pub struct Bus {
+    channels: Vec<Channel>,
+    usage: Usage,
+}
+
+impl Bus {
+    /// Publishes `message` on channel `c`: its sequence number, or `None` when the channel is unknown or the
+    /// message does not fit under the cap (then nothing is stored).
+    pub fn publish(&mut self, c: usize, message: Vec<u8>) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if c >= self.channels.len() {
+            return None;
+        }
+        if self.channels[c].count == u64::MAX {
+            return None;
+        }
+        if !self.usage.try_take(message.len() as u64) {
+            return None;
+        }
+        self.channels[c].append(message)
+    }
+}
+
+// ---- the server ----
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Writes `n` in decimal.
+fn push_decimal(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// The part of `s` before its first space, and the part after that space (empty when there is none).
+fn cut(s: &[u8]) -> (&[u8], &[u8])
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < s.len() && s[i] != b' ' {
+        i += 1;
+    }
+    if i < s.len() {
+        let (word, after) = s.split_at(i);
+        (word, after.split_at(1).1)
+    } else {
+        (s, s.split_at(s.len()).1)
+    }
+}
+
+/// The reply to one request line.
+#[partial]
+fn answer(bus: &Mutex<Bus>, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if line.len() >= 2 && line[0] == b'P' && line[1] == b' ' {
+        // `P channel message`: the message is the rest of the line, spaces and all
+        let (word, message) = cut(line.split_at(2).1);
+        let Some(c) = number(word) else {
+            out.push(b'?');
+            out.push(b'\n');
+            return out;
+        };
+        let mut copy = Vec::new();
+        for &b in message {
+            copy.push(b);
+        }
+        match bus.lock().publish(c as usize, copy) {
+            Some(seq) => {
+                out.push(b'S');
+                out.push(b' ');
+                push_decimal(&mut out, seq);
+            }
+            None => out.push(b'F'),
+        }
+    } else if line.len() >= 2 && line[0] == b'R' && line[1] == b' ' {
+        let (a, rest) = cut(line.split_at(2).1);
+        let (b, rest) = cut(rest);
+        let (m, rest) = cut(rest);
+        let parsed = match (number(a), number(b), number(m)) {
+            (Some(c), Some(from), Some(max)) if rest.len() == 0 => Some((c, from, max)),
+            _ => None,
+        };
+        let Some((c, from, max)) = parsed else {
+            out.push(b'?');
+            out.push(b'\n');
+            return out;
+        };
+        let want = if max < MAX_READ { max } else { MAX_READ };
+        let mut body = Vec::new();
+        let got = {
+            let bus = bus.lock();
+            if (c as usize) < bus.channels.len() {
+                Some(bus.channels[c as usize].read_into(&mut body, from, want))
+            } else {
+                None
+            }
+        };
+        match got {
+            Some(count) => {
+                out.push(b'M');
+                out.push(b' ');
+                push_decimal(&mut out, from);
+                out.push(b' ');
+                push_decimal(&mut out, count);
+                out.push(b'\n');
+                for &b in body.as_slice() {
+                    out.push(b);
+                }
+                return out;
+            }
+            None => out.push(b'?'),
+        }
+    } else if line.len() >= 2 && line[0] == b'N' && line[1] == b' ' {
+        let state = match number(line.split_at(2).1) {
+            Some(c) => {
+                let bus = bus.lock();
+                if (c as usize) < bus.channels.len() {
+                    Some((bus.channels[c as usize].count, bus.usage.bytes))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        match state {
+            Some((count, bytes)) => {
+                out.push(b'N');
+                out.push(b' ');
+                push_decimal(&mut out, count);
+                out.push(b' ');
+                push_decimal(&mut out, bytes);
+            }
+            None => out.push(b'?'),
+        }
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it or sends a line longer than `MAX_LINE`.
+#[unconfined]
+#[partial]
+fn serve(bus: &Mutex<Bus>, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(bus, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else if pending_line.len() < MAX_LINE {
+                pending_line.push(b);
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, bus: &Mutex<Bus>)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(bus, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// starting threads, and the heap's) are stated here, not proved: std's call table has no row for starting a
+/// thread, so no limited function can start one.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() != 4 {
+        return 2;
+    }
+    let (Some(port), Some(workers), Some(count), Some(max)) = (
+        number(args[0].as_slice()),
+        number(args[1].as_slice()),
+        number(args[2].as_slice()),
+        number(args[3].as_slice()),
+    ) else {
+        return 2;
+    };
+    if port > 65535 || workers == 0 || workers > 256 || count == 0 || count > 65536 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    let mut channels = Vec::new();
+    let mut c = 0;
+    while c < count {
+        channels.push(Channel::new());
+        c += 1;
+    }
+    let bus = Arc::new(Mutex::new(Bus { channels, usage: Usage::new(max) }));
+    // The other workers on threads of their own and the last one on this thread; none of them returns, so the
+    // bus is never dropped
+    let mut w = 1;
+    while w < workers {
+        let (bus, listener) = (bus.clone(), listener.clone());
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, &bus);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, &bus);
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

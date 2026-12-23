@@ -1,0 +1,46 @@
+[
+  {
+    "what": "an extra system call: replies written to standard error",
+    "expect": "in write_all",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "        let written = io::write(OUTPUT, bytes)?;\n",
+        "new": "        let written = io::write(2, bytes)?;\n"
+      }
+    ]
+  },
+  {
+    "what": "a tail cut that can read one byte past the end of the content",
+    "expect": "in kept_content",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while tail < content.len() && continues(content[tail]) {\n",
+        "new": "    while tail <= content.len() && continues(content[tail]) {\n"
+      }
+    ]
+  },
+  {
+    "what": "JSON inside a string written at the same depth, so nesting has no bound",
+    "expect": "in canonical_inner",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    if canonical(&mut scratch, s.as_slice(), &inner, 0, depth + 1) {\n",
+        "new": "    if canonical(&mut scratch, s.as_slice(), &inner, 0, depth) {\n"
+      }
+    ]
+  },
+  {
+    "what": "a cutoff loop that never moves the cutoff",
+    "expect": "in pack",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "            c = c.saturating_add(1);\n",
+        "new": "            c = c.saturating_add(0);\n"
+      }
+    ]
+  }
+]

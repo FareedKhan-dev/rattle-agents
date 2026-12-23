@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+-- The default tactic answers every goal of this program: the invariant at each change of a `Budget`, `settle`'s
+-- contract, and the limits on system calls (the `-allowed` goals).
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic

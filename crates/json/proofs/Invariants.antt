@@ -1,0 +1,105 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.json.crate.given use
+    element-given, hex4-given, is_utf8-given, member-given, parse-given, push_decimal-given, push_span-given,
+    push_string-given, push_value-given, push_value-size-type, same-given, string-given, unsigned-given,
+    validate-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- The scan moves one byte forward every turn.
+abbrev pub validate {𝓁} : validate-given {𝓁, _}
+validate = record {
+  loop-at = λ now. now.at ≤ length now.text.now;
+  loop-at-measure = λ now. length now.text - now.at;
+}
+
+-- The document layer. Every loop moves forward through a text or a node list, so what is left of it shrinks.
+
+abbrev pub parse {𝓁} : parse-given {𝓁, _}
+parse = record {
+  loop-at = λ now. now.at ≤ length now.text.now;
+  loop-at-measure = λ now. length now.text - now.at;
+}
+
+-- Siblings are followed only forward, so the nodes after `child` shrink.
+abbrev pub member {𝓁} : member-given {𝓁, _}
+member = record {
+  loop-child = λ now. ⊤;
+  loop-child-measure = λ now. length now.nodes - now.child;
+}
+
+abbrev pub element {𝓁} : element-given {𝓁, _}
+element = record {
+  loop-child = λ now. now.passed ≤ now.k;
+  loop-child-measure = λ now. length now.nodes - now.child;
+}
+
+abbrev pub same {𝓁} : same-given {𝓁, _}
+same = record {
+  loop-i = λ now. (now.i ≤ length now.a.now) × (length now.a.now ≡ length now.b.now);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+-- `stop` is the byte before the closing quote, inside the text; an escape moves `i` by 2 or more.
+abbrev pub string {𝓁} : string-given {𝓁, _}
+string = record {
+  loop-i = λ now. now.stop ≤ length now.text.now;
+  loop-i-measure = λ now. now.stop - now.i;
+}
+
+abbrev pub hex4 {𝓁} : hex4-given {𝓁, _}
+hex4 = record {
+  loop-k = λ now. now.k ≤ 4;
+  loop-k-measure = λ now. 4 - now.k;
+}
+
+abbrev pub unsigned {𝓁} : unsigned-given {𝓁, _}
+unsigned = record {
+  loop-i = λ now. (now.i ≤ now.n.end) × (now.n.end ≤ length now.text.now);
+  loop-i-measure = λ now. now.n.end - now.i;
+}
+
+abbrev pub push_string {𝓁} : push_string-given {𝓁, _}
+push_string = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+-- At most 20 digits: the first loop fills them, the second writes them back in order.
+abbrev pub push_decimal {𝓁} : push_decimal-given {𝓁, _}
+push_decimal = record {
+  loop-count = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-measure = λ now. 20 - now.count;
+  loop-count-2 = λ now. (now.count ≤ 20) × (length now.digits ≡ 20);
+  loop-count-2-measure = λ now. now.count;
+}
+
+-- A lead byte allows at most 3 continuation bytes, and the scan is inside the text when it reads one.
+abbrev pub is_utf8 {𝓁} : is_utf8-given {𝓁, _}
+is_utf8 = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+  loop-k = λ now. (2 ≤ now.k) × (now.k ≤ now.more + 1) × (now.more ≤ 3);
+  loop-k-measure = λ now. now.more + 1 - now.k;
+}
+
+-- Each nested container is one level deeper, and nothing past `MAX_DEPTH` (64) is written.
+abbrev pub push_value-size {𝓁} : push_value-size-type {𝓁}
+push_value-size _ _ _ _ depth = 65 - depth
+
+abbrev pub push_value {𝓁} : push_value-given {𝓁, _}
+push_value = record {
+  loop-child = λ now. ⊤;
+  loop-child-measure = λ now. length now.nodes - now.child;
+}
+
+abbrev pub push_span {𝓁} : push_span-given {𝓁, _}
+push_span = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.text - now.i;
+}

@@ -1,0 +1,235 @@
+//! The edit applier: replace the one place where `old` occurs in a file with `new`.
+//!
+//! What the verdict claims:
+//! - `apply` is total, and its contract covers every case: with `Ok`, the file has exactly one place that
+//!   holds `old`, the bytes before and after it are unchanged, and the place now holds `new`; with
+//!   `Err(NotFound)`, no place holds `old`; with `Err(Ambiguous)`, two places do, and nothing is edited.
+//! - `main`'s only system calls are reads, writes to standard output, and the heap's own (mapping pages,
+//!   futexes, and an abort when memory runs out). It never panics. This limit is part of the verdict, and every
+//!   function it calls has a limit of its own: the pure ones none at all or only the heap's.
+//!
+//! The protocol, on standard input and output, for one or more edits:
+//! - a request is three lengths as 8-byte little-endian numbers (file, old, new), then those bytes;
+//! - a reply is one status byte: `A` and an 8-byte length and the edited file, or `N` (not found),
+//!   `M` (more than one place), or `B` (a malformed request, after which nothing more is read).
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// Why an edit was not made. A plain copy type: this crate has no type of its own to drop, so every drop under a
+/// limit is the standard library's, whose limits are known.
+#[derive(Clone, Copy)]
+pub enum Miss {
+    /// No place holds `old`
+    NotFound,
+    /// Two places or more hold `old`
+    Ambiguous,
+}
+
+/// Whether `old` occurs in `text` at byte `at`.
+fn occurs_at(text: &[u8], old: &[u8], at: usize) -> bool
+    requires { at ≤ length text.now }
+    ensures { (result ≡ true) ↔ specs.Hit text.now old.now at }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let (_, rest) = text.split_at(at);
+    rest.starts_with(old)
+}
+
+/// `text` with the `count` bytes at `at` replaced by `new`.
+fn splice(text: &[u8], at: usize, count: usize, new: &[u8]) -> Vec<u8>
+    requires { at + count ≤ length text.now }
+    ensures { result ≡ specs.splice text.now at count new.now }
+    spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let (front, rest) = text.split_at(at);
+    let (_, back) = rest.split_at(count);
+    let mut out = Vec::new();
+    for &x in front {
+        out.push(x);
+    }
+    for &y in new {
+        out.push(y);
+    }
+    for &z in back {
+        out.push(z);
+    }
+    out
+}
+
+/// Replaces the one place where `old` occurs in `text` with `new`.
+pub fn apply(text: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>, Miss>
+    ensures applied {
+        (out : List ℕ) → result ≡ Ok out →
+        (at : ℕ) × specs.Hit text.now old.now at × specs.OnlyHit text.now old.now at
+        × (out ≡ specs.splice text.now at (length old.now) new.now)
+    }
+    ensures not_found { result ≡ Err types.NotFound → specs.NoHit text.now old.now }
+    ensures ambiguous {
+        result ≡ Err types.Ambiguous →
+        (first : ℕ) × (second : ℕ) × (first < second)
+        × specs.Hit text.now old.now first × specs.Hit text.now old.now second
+    }
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if old.len() > text.len() {
+        return Err(Miss::NotFound);
+    }
+    let last = text.len() - old.len();
+    let mut found: Option<usize> = None;
+    let mut at: usize = 0;
+    while at <= last {
+        if occurs_at(text, old, at) {
+            match found {
+                Some(_) => return Err(Miss::Ambiguous),
+                None => found = Some(at),
+            }
+        }
+        at += 1;
+    }
+    match found {
+        None => Err(Miss::NotFound),
+        Some(first) => Ok(splice(text, first, old.len(), new)),
+    }
+}
+
+/// The number in the first 8 bytes of `bytes`, little-endian, or None if it does not fit a usize.
+fn read_length(bytes: &[u8]) -> Option<usize>
+    requires { 8 ≤ length bytes.now }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value as usize)
+}
+
+/// Appends `n` as 8 bytes, little-endian.
+fn push_length(out: &mut Vec<u8>, n: usize)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k += 1;
+    }
+}
+
+/// Reads all of standard input.
+#[unconfined]
+#[partial]
+fn read_all() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(INPUT, &mut buffer)?;
+        if count == 0 {
+            return Ok(request);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            request.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+/// The reply to one request: a status byte, and for an edit its length and bytes.
+fn reply_to(edit: Result<Vec<u8>, Miss>) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    match edit {
+        Ok(file) => {
+            out.push(b'A');
+            push_length(&mut out, file.len());
+            for &b in file.as_slice() {
+                out.push(b);
+            }
+        }
+        Err(Miss::NotFound) => out.push(b'N'),
+        Err(Miss::Ambiguous) => out.push(b'M'),
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let input = match read_all() {
+        Ok(bytes) => bytes,
+        Err(_) => return 2,
+    };
+    let mut rest = input.as_slice();
+    let mut status: u8 = 0;
+    while rest.len() > 0 {
+        if rest.len() < 24 {
+            status = 1;
+            break;
+        }
+        let (header, body) = rest.split_at(24);
+        let (first, others) = header.split_at(8);
+        let (second, third) = others.split_at(8);
+        let (Some(text_len), Some(old_len), Some(new_len)) = (read_length(first), read_length(second), read_length(third)) else {
+            status = 1;
+            break;
+        };
+        if text_len > body.len() {
+            status = 1;
+            break;
+        }
+        let (text, body) = body.split_at(text_len);
+        if old_len > body.len() {
+            status = 1;
+            break;
+        }
+        let (old, body) = body.split_at(old_len);
+        if new_len > body.len() {
+            status = 1;
+            break;
+        }
+        let (new, body) = body.split_at(new_len);
+        let reply = reply_to(apply(text, old, new));
+        if write_all(reply.as_slice()).is_err() {
+            return 2;
+        }
+        rest = body;
+    }
+    if status == 1 && write_all(&[b'B']).is_err() {
+        return 2;
+    }
+    status
+}

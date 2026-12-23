@@ -1,0 +1,19 @@
+[
+  {
+    "what": "an extra system call: echoing the input to standard error",
+    "expect": "in serve_stdin",
+    "edits": [{"file": "src/main.rt", "old": "        let (got, _) = buffer.split_at(count);\n",
+               "new": "        let (got, _) = buffer.split_at(count);\n        let _ = io::write(2, got);\n"}]
+  },
+  {
+    "what": "an offset written as nine bytes instead of eight",
+    "expect": "in push_u64",
+    "edits": [{"file": "src/main.rt", "old": "    while k < 8 {\n", "new": "    while k <= 8 {\n"}]
+  },
+  {
+    "what": "harmless: a type written out",
+    "expect": "",
+    "edits": [{"file": "src/main.rt", "old": "    let status = serve_stdin(&mut parser);\n",
+               "new": "    let status: u8 = serve_stdin(&mut parser);\n"}]
+  }
+]

@@ -1,0 +1,429 @@
+//! The program-aware request queue: agents' model requests wait here, and the model's dispatchers take
+//! them in least-attained-service order (Autellix's PLAS): the waiting request whose program has used the least
+//! model service so far goes first, ties by arrival. Short agents are not stuck behind long ones.
+//!
+//! What the verdict claims:
+//! - inside the queue no request is lost: every request ever accepted is waiting, running, done or cancelled
+//!   (`Queue`'s invariant, kept for every value the program holds, under any schedule of the workers that share
+//!   the queue behind one lock), and each step moves one request from one state to the next;
+//! - nothing panics, on any line (that every line gets an answer is tested);
+//! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
+//!   opened. `main`'s own setup calls are stated, not proved.
+//!
+//! The protocol, one request per line over TCP on 127.0.0.1:
+//!   `S program payload`   submits a request for `program` (below PROGRAMS); the payload is the rest of the line:
+//!                         `Q id`, or `F` when MAX_WAITING requests wait already
+//!   `T`                   takes the next request: `R id program payload`, or `E` when none waits
+//!   `D id used`           marks a taken request done, adding `used` to its program's service: `K`, or `U`
+//!   `C id`                cancels a waiting request: `K`, or `U`
+//!   `L`                   gives `L waiting running done cancelled accepted`
+//!   anything else         gives `?`
+//! Arguments: `request_queue PORT WORKERS PROGRAMS MAX_WAITING`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+/// The longest request line read; a longer one closes the connection.
+const MAX_LINE: usize = 16777216;
+
+/// Every request the queue holds or has held. The waiting ones keep their arrival order in three parallel
+/// vectors, the running ones in two. Verified code keeps `none_lost` true for every `Queue` that exists.
+#[derive(Drop)]
+pub struct Queue {
+    ids: Vec<u64>,
+    programs: Vec<usize>,
+    payloads: Vec<Vec<u8>>,
+    run_ids: Vec<u64>,
+    run_programs: Vec<usize>,
+    /// The service each program has used so far
+    attained: Vec<u64>,
+    next_id: u64,
+    accepted: u64,
+    done: u64,
+    cancelled: u64,
+    max_waiting: usize,
+    ghost none_lost: { accepted ≡ length ids + length run_ids + done + cancelled },
+}
+
+impl Queue {
+    pub fn new(programs: usize, max_waiting: usize) -> Queue
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut attained = Vec::new();
+        let mut p: usize = 0;
+        while p < programs {
+            attained.push(0);
+            p += 1;
+        }
+        Queue {
+            ids: Vec::new(),
+            programs: Vec::new(),
+            payloads: Vec::new(),
+            run_ids: Vec::new(),
+            run_programs: Vec::new(),
+            attained,
+            next_id: 0,
+            accepted: 0,
+            done: 0,
+            cancelled: 0,
+            max_waiting,
+        }
+    }
+
+    /// The service `program` has used, or the most there is for a program the queue does not know.
+    fn service_of(&self, program: usize) -> u64
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if program < self.attained.len() { self.attained[program] } else { u64::MAX }
+    }
+
+    /// Adds a waiting request and returns its id; `None` (nothing added) for an unknown program or a full queue.
+    pub fn submit(&mut self, program: usize, payload: Vec<u8>) -> Option<u64>
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if program >= self.attained.len() || self.ids.len() >= self.max_waiting {
+            return None;
+        }
+        if self.accepted == u64::MAX || self.next_id == u64::MAX {
+            return None;
+        }
+        let id = self.next_id;
+        self.ids.push(id);
+        self.programs.push(program);
+        self.payloads.push(payload);
+        self.next_id = id + 1;
+        self.accepted = self.accepted + 1;
+        Some(id)
+    }
+
+    /// Moves the waiting request with the least attained service (the earliest of equals) to running, and gives
+    /// its id, program and payload; `None` when none waits.
+    pub fn take(&mut self) -> Option<(u64, usize, Vec<u8>)>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let n = self.ids.len();
+        if n == 0 || self.programs.len() != n || self.payloads.len() != n {
+            return None;
+        }
+        let mut best: usize = 0;
+        let mut best_service = self.service_of(self.programs[0]);
+        let mut i: usize = 1;
+        while i < n && i < self.programs.len() {
+            let service = self.service_of(self.programs[i]);
+            if service < best_service {
+                best = i;
+                best_service = service;
+            }
+            i += 1;
+        }
+        if best >= self.ids.len() || best >= self.programs.len() || best >= self.payloads.len() {
+            return None;
+        }
+        let id = self.ids.remove(best);
+        let program = self.programs.remove(best);
+        let payload = self.payloads.remove(best);
+        self.run_ids.push(id);
+        self.run_programs.push(program);
+        Some((id, program, payload))
+    }
+
+    /// Marks running request `id` done, adding `used` to its program's service; false when it is not running.
+    pub fn finish(&mut self, id: u64, used: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j: usize = 0;
+        while j < self.run_ids.len() && self.run_ids[j] != id {
+            j += 1;
+        }
+        if j >= self.run_ids.len() || j >= self.run_programs.len() {
+            return false;
+        }
+        let Some(done) = self.done.checked_add(1) else {
+            return false;
+        };
+        let _ = self.run_ids.remove(j);
+        let program = self.run_programs.remove(j);
+        if program < self.attained.len() {
+            self.attained[program] = self.attained[program].saturating_add(used);
+        }
+        self.done = done;
+        true
+    }
+
+    /// Cancels waiting request `id`; false when it is not waiting.
+    pub fn cancel(&mut self, id: u64) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j: usize = 0;
+        while j < self.ids.len() && self.ids[j] != id {
+            j += 1;
+        }
+        if j >= self.ids.len() || j >= self.programs.len() || j >= self.payloads.len() {
+            return false;
+        }
+        let Some(cancelled) = self.cancelled.checked_add(1) else {
+            return false;
+        };
+        let _ = self.ids.remove(j);
+        let _ = self.programs.remove(j);
+        let _ = self.payloads.remove(j);
+        self.cancelled = cancelled;
+        true
+    }
+
+    /// The numbers waiting, running, done, cancelled and accepted.
+    pub fn counts(&self) -> [u64; 5]
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        [self.ids.len() as u64, self.run_ids.len() as u64, self.done, self.cancelled, self.accepted]
+    }
+}
+
+// ---- the server ----
+
+/// The decimal number in `bytes`, or None.
+fn number(bytes: &[u8]) -> Option<u64>
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if bytes.len() == 0 || bytes.len() > 19 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        value = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add((b - b'0') as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// Writes `n` in decimal.
+fn push_decimal(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut digits = [0u8; 20];
+    let mut count: usize = 0;
+    let mut rest = n;
+    while count < 20 {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(digits[count]);
+    }
+}
+
+/// The part of `s` before its first space, and the part after that space (empty when there is none).
+fn cut(s: &[u8]) -> (&[u8], &[u8])
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut i: usize = 0;
+    while i < s.len() && s[i] != b' ' {
+        i += 1;
+    }
+    if i < s.len() {
+        let (word, after) = s.split_at(i);
+        (word, after.split_at(1).1)
+    } else {
+        (s, s.split_at(s.len()).1)
+    }
+}
+
+/// The reply to one request line.
+#[partial]
+fn answer(queue: &Mutex<Queue>, line: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    if line.len() >= 2 && line[0] == b'S' && line[1] == b' ' {
+        // `S program payload`: the payload is the rest of the line, spaces and all
+        let (word, payload) = cut(line.split_at(2).1);
+        match number(word) {
+            Some(program) => {
+                let mut copy = Vec::new();
+                for &b in payload {
+                    copy.push(b);
+                }
+                match queue.lock().submit(program as usize, copy) {
+                    Some(id) => {
+                        out.push(b'Q');
+                        out.push(b' ');
+                        push_decimal(&mut out, id);
+                    }
+                    None => out.push(b'F'),
+                }
+            }
+            None => out.push(b'?'),
+        }
+    } else if line.len() == 1 && line[0] == b'T' {
+        match queue.lock().take() {
+            Some((id, program, payload)) => {
+                out.push(b'R');
+                out.push(b' ');
+                push_decimal(&mut out, id);
+                out.push(b' ');
+                push_decimal(&mut out, program as u64);
+                out.push(b' ');
+                for &b in payload.as_slice() {
+                    out.push(b);
+                }
+            }
+            None => out.push(b'E'),
+        }
+    } else if line.len() >= 2 && line[0] == b'D' && line[1] == b' ' {
+        let (a, rest) = cut(line.split_at(2).1);
+        let (b, rest) = cut(rest);
+        match (number(a), number(b)) {
+            (Some(id), Some(used)) if rest.len() == 0 => {
+                let finished = queue.lock().finish(id, used);
+                out.push(if finished { b'K' } else { b'U' });
+            }
+            _ => out.push(b'?'),
+        }
+    } else if line.len() >= 2 && line[0] == b'C' && line[1] == b' ' {
+        match number(line.split_at(2).1) {
+            Some(id) => {
+                let cancelled = queue.lock().cancel(id);
+                out.push(if cancelled { b'K' } else { b'U' });
+            }
+            None => out.push(b'?'),
+        }
+    } else if line.len() == 1 && line[0] == b'L' {
+        let counts = queue.lock().counts();
+        out.push(b'L');
+        for value in counts {
+            out.push(b' ');
+            push_decimal(&mut out, value);
+        }
+    } else {
+        out.push(b'?');
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Serves one connection until the client closes it or sends a line longer than `MAX_LINE`.
+#[unconfined]
+#[partial]
+fn serve(queue: &Mutex<Queue>, mut stream: TcpStream)
+    spec { λ run. limited_to (λ _ _ _. call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut pending_line: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => count,
+        };
+        for &b in buffer.split_at(count).0 {
+            if b == b'\n' {
+                let reply = answer(queue, pending_line.as_slice());
+                if stream.write_all(reply.as_slice()).is_err() {
+                    return;
+                }
+                pending_line.clear();
+            } else if pending_line.len() < MAX_LINE {
+                pending_line.push(b);
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves the connections one worker accepts, until accepting fails.
+#[unconfined]
+#[partial]
+fn accept_loop(listener: &TcpListener, queue: &Mutex<Queue>)
+    spec { λ run. limited_to (λ _ _ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => serve(queue, stream),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Reads the arguments, binds the socket and starts the workers. Its calls (socket, setsockopt, bind, listen,
+/// starting threads, and the heap's) are stated here, not proved: std's call table has no row for starting a
+/// thread, so no limited function can start one.
+#[unconfined]
+#[partial]
+fn main() -> u8
+{
+    let args = read_arguments();
+    if args.len() != 4 {
+        return 2;
+    }
+    let (Some(port), Some(workers), Some(programs), Some(max_waiting)) = (
+        number(args[0].as_slice()),
+        number(args[1].as_slice()),
+        number(args[2].as_slice()),
+        number(args[3].as_slice()),
+    ) else {
+        return 2;
+    };
+    if port > 65535 || workers == 0 || workers > 256 || programs == 0 || programs > 1048576 || max_waiting > 16777216 {
+        return 2;
+    }
+    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port as u16))) {
+        Ok(it) => Arc::new(it),
+        Err(_) => return 3,
+    };
+    let queue = Arc::new(Mutex::new(Queue::new(programs as usize, max_waiting as usize)));
+    // The other workers on threads of their own and the last one on this thread; none of them returns, so the
+    // queue is never dropped
+    let mut w = 1;
+    while w < workers {
+        let (queue, listener) = (queue.clone(), listener.clone());
+        std::thread::spawn_detached(move || -> () spec { λ run. partial (λ _. call_named "accept4" ∪ call_named "read" ∪ call_named "sendto" ∪ call_named "close" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) (λ _. ⊤) run (λ _ _. ⊤) } {
+            loop {
+                accept_loop(&listener, &queue);
+            }
+        });
+        w += 1;
+    }
+    loop {
+        accept_loop(&listener, &queue);
+    }
+}
+
+/// The program's arguments after its name, as bytes.
+#[partial]
+fn read_arguments() -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut all = Vec::new();
+    let mut arguments = std::env::args();
+    let _program = arguments.next_bytes();
+    loop {
+        match arguments.next_bytes() {
+            Some(bytes) => {
+                let mut one = Vec::new();
+                for &b in bytes {
+                    one.push(b);
+                }
+                all.push(one);
+            }
+            None => return all,
+        }
+    }
+}

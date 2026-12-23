@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# A test program for the JSON crate: it reads texts and writes back each one's compact form, so
+# bench/json/json_bench.py can compare the crate with Python's own parser. It is not one of the eighteen services, and
+# it is built without proofs, which Rattle calls `proved = False` and gives no guarantee for.
+rattle_binary(
+    name = "json_probe",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//crates/json",
+        "@rattle//library/std",
+    ],
+)

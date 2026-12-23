@@ -1,0 +1,138 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.grammar_masks.crate.given use
+    answer_ready-given, any_unused-given, before-given, compile-given, fits-given, line_end-given, main-given,
+    mask_for-given, may_close-given, narrow-given, piece-given, push_u64-given, read_tables-given, read_u64-given,
+    set_first-given, vocab-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- Comparing two words byte by byte.
+abbrev pub before {𝓁} : before-given {𝓁, _}
+before = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+-- The scans of a sorted range move up to its end.
+abbrev pub narrow {𝓁} : narrow-given {𝓁, _}
+narrow = record {
+  loop-a = λ now. ⊤;
+  loop-a-measure = λ now. now.hi - now.a;
+  loop-b = λ now. ⊤;
+  loop-b-measure = λ now. now.hi - now.b;
+}
+
+abbrev pub line_end {𝓁} : line_end-given {𝓁, _}
+line_end = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+abbrev pub piece {𝓁} : piece-given {𝓁, _}
+piece = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.s - now.i;
+}
+
+-- Each pass moves past at least one line; the last loop walks the keys.
+abbrev pub compile {𝓁} : compile-given {𝓁, _}
+compile = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.s - now.at;
+  loop-at-2 = λ now. ⊤;
+  loop-at-2-measure = λ now. length now.s - now.at;
+  loop-at-3 = λ now. ⊤;
+  loop-at-3-measure = λ now. length now.s - now.at;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.keys_hi - now.k;
+}
+
+abbrev pub any_unused {𝓁} : any_unused-given {𝓁, _}
+any_unused = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.hi - now.k;
+}
+
+abbrev pub may_close {𝓁} : may_close-given {𝓁, _}
+may_close = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+-- Every id once to read its bytes, the 256 first bytes twice, the bucket slots, every id again to file it.
+abbrev pub vocab {𝓁} : vocab-given {𝓁, _}
+vocab = record {
+  loop-id = λ now. ⊤;
+  loop-id-measure = λ now. now.n - now.id;
+  loop-b = λ now. ⊤;
+  loop-b-measure = λ now. 256 - now.b;
+  loop-b-2 = λ now. ⊤;
+  loop-b-2-measure = λ now. 256 - now.b;
+  loop-fill = λ now. ⊤;
+  loop-fill-measure = λ now. now.total - now.fill;
+  loop-id-2 = λ now. ⊤;
+  loop-id-2-measure = λ now. now.n - now.id;
+}
+
+abbrev pub fits {𝓁} : fits-given {𝓁, _}
+fits = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub set_first {𝓁} : set_first-given {𝓁, _}
+set_first = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.full - now.k;
+  loop-id = λ now. ⊤;
+  loop-id-measure = λ now. now.top - now.id;
+}
+
+-- The zero bytes, then the 256 first bytes, each with its bucket.
+abbrev pub mask_for {𝓁} : mask_for-given {𝓁, _}
+mask_for = record {
+  loop-z = λ now. ⊤;
+  loop-z-measure = λ now. now.n_bytes - now.z;
+  loop-c = λ now. ⊤;
+  loop-c-measure = λ now. 256 - now.c;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.closing - now.j;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.end - now.k;
+}
+
+abbrev pub push_u64 {𝓁} : push_u64-given {𝓁, _}
+push_u64 = record {
+  loop-k = λ now. now.k ≤ 8;
+  loop-k-measure = λ now. 8 - now.k;
+}
+
+abbrev pub read_u64 {𝓁} : read_u64-given {𝓁, _}
+read_u64 = record {
+  loop-k = λ now. (now.k ≤ 8) × (8 ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.k;
+}
+
+-- Each answered request moves past its 8-byte length and its body.
+abbrev pub answer_ready {𝓁} : answer_ready-given {𝓁, _}
+answer_ready = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.pending - now.at;
+}
+
+abbrev pub read_tables {𝓁} : read_tables-given {𝓁, _}
+read_tables = record {
+  loop-count = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}
+
+abbrev pub main {𝓁} : main-given {𝓁, _}
+main = record {
+  loop-buffer = λ now. length now.buffer ≡ 16384;
+  loop-b = λ now. length now.buffer ≡ 16384;
+}

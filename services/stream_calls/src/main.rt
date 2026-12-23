@@ -1,0 +1,550 @@
+//! The streaming tool-call parser: read a model's output as it streams, and report each tool call the
+//! moment its `</function>` arrives, so the harness can start the tool before the turn ends.
+//!
+//! What the verdict claims:
+//! - the parser is total: it ends on every input, and never panics;
+//! - tested, not proved: feeding a stream in pieces reports exactly what feeding it whole reports. The bench checks
+//!   this at many split points against an independent batch parser;
+//! - `main`'s only system calls are reads, writes to standard output, and the heap's own.
+//!
+//! The calls look like Qwen3.5's chat template writes them:
+//!   <tool_call> <function=NAME> (<parameter=KEY> VALUE </parameter>)* </function> </tool_call>
+//! with whitespace allowed between tags. A `<think>` ... `</think>` region is skipped. A NAME or KEY is 1 to 255
+//! bytes with no newline and no `<`. A VALUE is every byte up to the first `</parameter>`, less one leading and one
+//! trailing newline; its kind is 1 when its first non-whitespace byte is `{` or `[` and it is one JSON value
+//! (crates/json), 2 when it starts that way but is not, and 0 otherwise.
+//!
+//! The protocol: the first input byte is `T` when the stream starts inside a thinking region, anything else when it
+//! does not; the stream follows, and offsets count from its first byte. The events, numbers as 8-byte
+//! little-endian offsets:
+//! - `C` call_start call_end name_start name_end count, then per parameter key_start key_end value_start
+//!   value_end and a kind byte;
+//! - `X` call_start error_offset, for a call that breaks the rules (the byte at error_offset is then read as text);
+//! - `E` length state when the input ends, with state 0 in text, 1 in a thinking region, 2 inside a call.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{self, Errno};
+use json::Reader;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+// The words the parser looks for, by number.
+const TOOL_CALL: u8 = 0;
+const THINK_OPEN: u8 = 1;
+const THINK_CLOSE: u8 = 2;
+const FUNCTION: u8 = 3;
+const PARAMETER: u8 = 4;
+const END_FUNCTION: u8 = 5;
+const END_PARAMETER: u8 = 6;
+const END_TOOL_CALL: u8 = 7;
+const WORDS: u8 = 8;
+
+// What `advance` reports besides a word's number.
+const MATCHING: u8 = 254;
+const MISMATCH: u8 = 255;
+
+// The parser's modes.
+const TEXT: u8 = 0;
+const THINK: u8 = 1;
+const OPEN_WS: u8 = 2;
+const FUNC_NAME: u8 = 3;
+const PARAMS_WS: u8 = 4;
+const KEY_NAME: u8 = 5;
+const VALUE_FIRST: u8 = 6;
+const VALUE: u8 = 7;
+const CLOSE_WS: u8 = 8;
+
+// A value's kind while it is read.
+const UNDECIDED: u8 = 0;
+const TEXTUAL: u8 = 1;
+const CANDIDATE: u8 = 2;
+
+/// The longest name or key.
+const MAX_NAME: u16 = 255;
+
+/// Byte `k` of `word`, or 0 past its end.
+fn byte_at(word: &[u8], k: usize) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match word.get(k) {
+        Some(&c) => c,
+        None => 0,
+    }
+}
+
+/// Byte `k` of word number `id`, or 0 past its end.
+fn word_at(id: u8, k: usize) -> u8
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if id == TOOL_CALL {
+        return byte_at(b"<tool_call>", k);
+    }
+    if id == THINK_OPEN {
+        return byte_at(b"<think>", k);
+    }
+    if id == THINK_CLOSE {
+        return byte_at(b"</think>", k);
+    }
+    if id == FUNCTION {
+        return byte_at(b"<function=", k);
+    }
+    if id == PARAMETER {
+        return byte_at(b"<parameter=", k);
+    }
+    if id == END_FUNCTION {
+        return byte_at(b"</function>", k);
+    }
+    if id == END_PARAMETER {
+        return byte_at(b"</parameter>", k);
+    }
+    if id == END_TOOL_CALL {
+        return byte_at(b"</tool_call>", k);
+    }
+    0
+}
+
+/// The words a mode looks for, as bits.
+fn mask_of(mode: u8) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if mode == TEXT {
+        return 0b0000_0011;
+    }
+    if mode == THINK {
+        return 0b0000_0100;
+    }
+    if mode == OPEN_WS {
+        return 0b0000_1000;
+    }
+    if mode == PARAMS_WS {
+        return 0b0011_0000;
+    }
+    if mode == VALUE {
+        return 0b0100_0000;
+    }
+    if mode == CLOSE_WS {
+        return 0b1000_0000;
+    }
+    0
+}
+
+fn is_space(b: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+/// Appends `x` as 8 little-endian bytes.
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k += 1;
+    }
+}
+
+/// One parameter of the call being read.
+#[derive(Clone, Copy)]
+struct Param {
+    key_start: u64,
+    key_end: u64,
+    value_start: u64,
+    value_end: u64,
+    kind: u8,
+}
+
+/// The parser's whole state.
+#[derive(Drop)]
+struct Parser {
+    mode: u8,
+    /// The words still possible in the tag being matched, as bits
+    mask: u8,
+    /// How many bytes of that tag have matched
+    mpos: u8,
+    /// The offset of the byte being read
+    pos: u64,
+    /// Events not yet written
+    out: Vec<u8>,
+    call_start: u64,
+    name_start: u64,
+    name_end: u64,
+    key_start: u64,
+    key_end: u64,
+    value_start: u64,
+    /// Bytes of the name or key read so far
+    name_len: u16,
+    params: Vec<Param>,
+    /// Bytes of the value read so far, and whether the last one was a newline
+    value_len: u64,
+    last_newline: bool,
+    kind: u8,
+    /// Reads the value as JSON while its kind is `CANDIDATE`
+    json: Reader,
+}
+
+impl Parser {
+        fn new(in_think: bool) -> Parser
+            spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        let mode = if in_think { THINK } else { TEXT };
+        Parser {
+            mode,
+            mask: mask_of(mode),
+            mpos: 0,
+            pos: 0,
+            out: Vec::new(),
+            call_start: 0,
+            name_start: 0,
+            name_end: 0,
+            key_start: 0,
+            key_end: 0,
+            value_start: 0,
+            name_len: 0,
+            params: Vec::new(),
+            value_len: 0,
+            last_newline: false,
+            kind: UNDECIDED,
+            json: Reader::new(),
+        }
+    }
+
+    /// Switches to `mode` with no tag matched yet.
+        fn enter(&mut self, mode: u8)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        self.mode = mode;
+        self.mask = mask_of(mode);
+        self.mpos = 0;
+    }
+
+    /// Matches `b` against the words still possible: `MISMATCH`, `MATCHING`, or the number of the word that `b`
+    /// completes.
+        fn advance(&mut self, b: u8) -> u8
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        let mut alive: u8 = 0;
+        let mut i: u8 = 0;
+        while i < WORDS {
+            if (self.mask & (1 << i)) != 0 && word_at(i, self.mpos as usize) == b {
+                alive = alive | (1 << i);
+            }
+            i += 1;
+        }
+        if alive == 0 {
+            return MISMATCH;
+        }
+        self.mask = alive;
+        self.mpos = self.mpos.saturating_add(1);
+        let mut j: u8 = 0;
+        while j < WORDS {
+            if (alive & (1 << j)) != 0 && word_at(j, self.mpos as usize) == 0 {
+                return j;
+            }
+            j += 1;
+        }
+        MATCHING
+    }
+
+    /// In a mode that looks for its words anywhere (text, thinking, a value): when a partial match fails, the bytes
+    /// it held go back to the value, and the match starts again at `b`.
+        fn search(&mut self, b: u8) -> u8
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        let r = self.advance(b);
+        if r != MISMATCH {
+            return r;
+        }
+        if self.mode == VALUE {
+            let held = self.mpos;
+            let mut k: u8 = 0;
+            while k < held {
+                self.take_value_byte(word_at(END_PARAMETER, k as usize));
+                k += 1;
+            }
+        }
+        self.mask = mask_of(self.mode);
+        self.mpos = 0;
+        let again = self.advance(b);
+        if again == MISMATCH {
+            self.mask = mask_of(self.mode);
+            self.mpos = 0;
+            if self.mode == VALUE {
+                self.take_value_byte(b);
+            }
+        }
+        again
+    }
+
+    /// What text mode does when `search` completes a word.
+        fn text_word(&mut self, r: u8)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        if r == TOOL_CALL {
+            self.call_start = self.pos.saturating_sub(10);
+            self.enter(OPEN_WS);
+        } else if r == THINK_OPEN {
+            self.enter(THINK);
+        }
+    }
+
+    /// The call breaks the rules at this byte: report it, and read the byte as text.
+        fn fail(&mut self, b: u8)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        self.out.push(b'X');
+        push_u64(&mut self.out, self.call_start);
+        push_u64(&mut self.out, self.pos);
+        self.enter(TEXT);
+        let r = self.search(b);
+        self.text_word(r);
+    }
+
+    /// One byte of a value, once it is sure not to belong to `</parameter>`.
+        fn take_value_byte(&mut self, b: u8)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        self.value_len = self.value_len.saturating_add(1);
+        self.last_newline = b == b'\n';
+        if self.kind == UNDECIDED {
+            if is_space(b) {
+                let _ = self.json.step(b);
+            } else if b == b'{' || b == b'[' {
+                self.kind = CANDIDATE;
+                let _ = self.json.step(b);
+            } else {
+                self.kind = TEXTUAL;
+            }
+        } else if self.kind == CANDIDATE {
+            let _ = self.json.step(b);
+        }
+    }
+
+    /// A value starts at offset `at`.
+        fn start_value(&mut self, at: u64)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        self.value_start = at;
+        self.value_len = 0;
+        self.last_newline = false;
+        self.kind = UNDECIDED;
+        self.json = Reader::new();
+        self.enter(VALUE);
+    }
+
+    /// `</parameter>` ends the value; its last byte is `self.pos`.
+        fn end_value(&mut self)
+            spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        let raw_end = self.pos.saturating_sub(11);
+        let value_end = if self.value_len > 0 && self.last_newline { raw_end.saturating_sub(1) } else { raw_end };
+        let kind = if self.kind == CANDIDATE {
+            if self.json.complete() && !self.json.failed() { 1 } else { 2 }
+        } else {
+            0
+        };
+        self.params.push(Param {
+            key_start: self.key_start,
+            key_end: self.key_end,
+            value_start: self.value_start,
+            value_end,
+            kind,
+        });
+        self.enter(PARAMS_WS);
+    }
+
+    /// One byte of a function name (`is_key` false) or a parameter key.
+        fn name_byte(&mut self, b: u8, is_key: bool)
+            spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        if b == b'>' {
+            if self.name_len == 0 {
+                self.fail(b);
+                return;
+            }
+            if is_key {
+                self.key_end = self.pos;
+                self.enter(VALUE_FIRST);
+            } else {
+                self.name_end = self.pos;
+                self.params = Vec::new();
+                self.enter(PARAMS_WS);
+            }
+            return;
+        }
+        if b == b'\n' || b == b'<' || self.name_len >= MAX_NAME {
+            self.fail(b);
+            return;
+        }
+        self.name_len += 1;
+    }
+
+    /// `</function>` ended the call: write its event.
+        fn emit_call(&mut self)
+            spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        self.out.push(b'C');
+        push_u64(&mut self.out, self.call_start);
+        push_u64(&mut self.out, self.pos.saturating_add(1));
+        push_u64(&mut self.out, self.name_start);
+        push_u64(&mut self.out, self.name_end);
+        push_u64(&mut self.out, self.params.len() as u64);
+        let mut i: usize = 0;
+        while i < self.params.len() {
+            let key_start = self.params[i].key_start;
+            let key_end = self.params[i].key_end;
+            let value_start = self.params[i].value_start;
+            let value_end = self.params[i].value_end;
+            let kind = self.params[i].kind;
+            push_u64(&mut self.out, key_start);
+            push_u64(&mut self.out, key_end);
+            push_u64(&mut self.out, value_start);
+            push_u64(&mut self.out, value_end);
+            self.out.push(kind);
+            i += 1;
+        }
+    }
+
+    /// Between tags inside a call: whitespace, then one of the mode's words.
+        fn expect_byte(&mut self, b: u8)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        if self.mpos == 0 && is_space(b) {
+            return;
+        }
+        let r = self.advance(b);
+        if r == MISMATCH {
+            self.fail(b);
+        } else if r == FUNCTION {
+            self.name_start = self.pos.saturating_add(1);
+            self.name_len = 0;
+            self.enter(FUNC_NAME);
+        } else if r == PARAMETER {
+            self.key_start = self.pos.saturating_add(1);
+            self.name_len = 0;
+            self.enter(KEY_NAME);
+        } else if r == END_FUNCTION {
+            self.emit_call();
+            self.enter(CLOSE_WS);
+        } else if r == END_TOOL_CALL {
+            self.enter(TEXT);
+        }
+    }
+
+    /// Reads one byte of the stream.
+        fn step(&mut self, b: u8)
+            spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        let mode = self.mode;
+        if mode == TEXT {
+            let r = self.search(b);
+            self.text_word(r);
+        } else if mode == THINK {
+            if self.search(b) == THINK_CLOSE {
+                self.enter(TEXT);
+            }
+        } else if mode == OPEN_WS || mode == PARAMS_WS || mode == CLOSE_WS {
+            self.expect_byte(b);
+        } else if mode == FUNC_NAME {
+            self.name_byte(b, false);
+        } else if mode == KEY_NAME {
+            self.name_byte(b, true);
+        } else if mode == VALUE_FIRST {
+            if b == b'\n' {
+                self.start_value(self.pos.saturating_add(1));
+            } else {
+                self.start_value(self.pos);
+                if self.search(b) == END_PARAMETER {
+                    self.end_value();
+                }
+            }
+        } else if mode == VALUE {
+            if self.search(b) == END_PARAMETER {
+                self.end_value();
+            }
+        }
+        self.pos = self.pos.saturating_add(1);
+    }
+
+    /// The input ended: write the last event.
+        fn finish(&mut self)
+            spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+        {
+        let state = if self.mode == TEXT { 0 } else if self.mode == THINK { 1 } else { 2 };
+        self.out.push(b'E');
+        push_u64(&mut self.out, self.pos);
+        self.out.push(state);
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+/// Reads standard input to its end, writing the parser's events as they come.
+#[unconfined]
+#[partial]
+fn serve_stdin(parser: &mut Parser) -> u8
+    spec { λ run. limited_to (λ _ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut buffer = [0u8; 4096];
+    let mut first = true;
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            break;
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            if first {
+                // The first byte says whether the stream starts inside a thought
+                first = false;
+                parser.enter(if b == b'T' { THINK } else { TEXT });
+            } else {
+                parser.step(b);
+            }
+        }
+        if parser.out.len() > 0 {
+            if write_all(parser.out.as_slice()).is_err() {
+                return 2;
+            }
+            parser.out.clear();
+        }
+    }
+    parser.finish();
+    if write_all(parser.out.as_slice()).is_err() {
+        return 2;
+    }
+    0
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut parser = Parser::new(false);
+    let status = serve_stdin(&mut parser);
+    // Taking the parser apart drops only its two vectors, whose drops are the standard library's; its own
+    // derived drop has no call limit
+    let Parser { out: _out, params: _params, .. } = parser;
+    status
+}

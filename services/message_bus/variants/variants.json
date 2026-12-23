@@ -1,0 +1,35 @@
+[
+  {
+    "what": "an extra system call: every reply also written to standard error",
+    "expect": "in serve",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "                let reply = answer(bus, pending_line.as_slice());\n",
+        "new": "                let reply = answer(bus, pending_line.as_slice());\n                let _ = std::io::write(2, reply.as_slice());\n"
+      }
+    ]
+  },
+  {
+    "what": "the reply's digit buffer one slot short of the 20 digits a u64 can need",
+    "expect": "in push_decimal",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    let mut digits = [0u8; 20];\n",
+        "new": "    let mut digits = [0u8; 19];\n"
+      }
+    ]
+  },
+  {
+    "what": "the word splitter reads one byte past the end of a line with no space",
+    "expect": "in cut",
+    "edits": [
+      {
+        "file": "src/main.rt",
+        "old": "    while i < s.len() && s[i] != b' ' {\n",
+        "new": "    while i <= s.len() && s[i] != b' ' {\n"
+      }
+    ]
+  }
+]

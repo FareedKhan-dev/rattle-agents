@@ -1,0 +1,2167 @@
+//! The shell command policy checker: find every command a bash command line can run, and allow it
+//! only when each one is on the policy's list.
+//!
+//! What the verdict claims:
+//! - everything but the three I/O functions is total, so the checker never panics and ends on every
+//!   input. Recursion ends because nesting is at most `MAX_DEPTH` deep (a size per method, by depth and rank), and
+//!   every loop whose turns call the parser checks that the turn moved the position (`stuck`), so a command on
+//!   which a loop would stall is refused instead; on the reference's inputs the check never fires. `main`'s only
+//!   system calls are reads, writes to standard output and the heap's own;
+//! - tested, not proved: the answer lists exactly the commands the grammar finds, and outside the grammar it is a
+//!   refusal. The grammar is `bench/shell_checker/grammar_ref.py`, which this file follows function by function,
+//!   and agreement with bash itself is tested against the bash oracle, which stubs every program (`oracle/`).
+//!
+//! A command is refused, with the offset where the reason was found, for one of four reasons: `SYNTAX` (outside
+//! the grammar), `DYNAMIC` (a command word that is not a literal), `FORBIDDEN` (a builtin that runs text the
+//! checker cannot see or changes how bash parses later text) and `HIDDEN` (a shell reading its script from a pipe
+//! or a file).
+//!
+//! The protocol: the first request is the allowlist (8-byte little-endian length, then names separated by
+//! newlines); each later request is one command line (8-byte length, then the bytes). Each reply is `A` (every
+//! command on the list) or `D` (one or more off it), then an 8-byte count and each name as an 8-byte length and its
+//! bytes; or `R`, a reason byte and an 8-byte offset; or `B` for a malformed tail, after which nothing more is
+//! read.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+// Why a command is refused.
+const SYNTAX: u8 = 1;
+const DYNAMIC: u8 = 2;
+const FORBIDDEN: u8 = 3;
+const HIDDEN: u8 = 4;
+
+/// The deepest nesting of constructs accepted. Every nested construct goes one level deeper, and past
+/// `MAX_DEPTH` the command is refused where the construct starts.
+const MAX_DEPTH: u8 = 32;
+
+// What ends a list, as bits.
+const END_PAREN: u16 = 1;
+const END_DSEMI: u16 = 2;
+const END_SEMI_AMP: u16 = 4;
+const END_DSEMI_AMP: u16 = 8;
+const END_BRACE: u16 = 16;
+const END_THEN: u16 = 32;
+const END_ELIF: u16 = 64;
+const END_ELSE: u16 = 128;
+const END_FI: u16 = 256;
+const END_DO: u16 = 512;
+const END_DONE: u16 = 1024;
+const END_ESAC: u16 = 2048;
+
+// What a redirection was.
+const REDIRECT_OTHER: u8 = 1;
+const REDIRECT_STDIN: u8 = 2;
+const REDIRECT_HERESTRING: u8 = 3;
+const REDIRECT_HEREDOC: u8 = 4;
+
+// The wrappers, which run the program named in their arguments.
+const ENV: u8 = 1;
+const TIMEOUT: u8 = 2;
+const NICE: u8 = 3;
+const NOHUP: u8 = 4;
+const STDBUF: u8 = 5;
+const SUDO: u8 = 6;
+const XARGS: u8 = 7;
+
+// ---- bytes and small byte strings ----
+
+fn is_blank(c: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == b' ' || c == b'\t'
+}
+
+/// The bytes that end an unquoted word.
+fn is_meta(c: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    match c {
+        b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' => true,
+        _ => false,
+    }
+}
+
+fn is_quoting(c: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == b'\'' || c == b'"' || c == b'\\' || c == b'$' || c == b'`'
+}
+
+fn is_name_start(c: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    c == b'_' || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+}
+
+fn is_name_byte(c: u8) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    is_name_start(c) || (c >= b'0' && c <= b'9')
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    a.len() == b.len() && a.starts_with(b)
+}
+
+fn copy_of(a: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    for &x in a {
+        out.push(x);
+    }
+    out
+}
+
+fn contains(list: &Vec<Vec<u8>>, name: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut k: usize = 0;
+    while k < list.len() {
+        if same(list[k].as_slice(), name) {
+            return true;
+        }
+        k = k.saturating_add(1);
+    }
+    false
+}
+
+fn copy_list(list: &Vec<Vec<u8>>) -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    let mut k: usize = 0;
+    while k < list.len() {
+        out.push(copy_of(list[k].as_slice()));
+        k = k.saturating_add(1);
+    }
+    out
+}
+
+/// Bash's reserved words, which open or close compound commands in command position.
+fn is_reserved(w: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    same(w, b"!") || same(w, b"{") || same(w, b"}") || same(w, b"if") || same(w, b"then") || same(w, b"elif")
+        || same(w, b"else") || same(w, b"fi") || same(w, b"while") || same(w, b"until") || same(w, b"do")
+        || same(w, b"done") || same(w, b"for") || same(w, b"in") || same(w, b"case") || same(w, b"esac")
+        || same(w, b"function") || same(w, b"select") || same(w, b"time") || same(w, b"[[") || same(w, b"]]")
+        || same(w, b"coproc")
+}
+
+/// Builtins that run text the checker cannot see, or change how bash parses what follows.
+fn is_forbidden(w: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    same(w, b"eval") || same(w, b"source") || same(w, b".") || same(w, b"trap") || same(w, b"alias")
+        || same(w, b"unalias") || same(w, b"enable") || same(w, b"shopt") || same(w, b"builtin")
+}
+
+fn is_shell(base: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    same(base, b"bash") || same(base, b"sh") || same(base, b"dash") || same(base, b"zsh") || same(base, b"ksh")
+}
+
+fn wrapper_kind(base: &[u8]) -> u8
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if same(base, b"env") {
+        return ENV;
+    }
+    if same(base, b"timeout") {
+        return TIMEOUT;
+    }
+    if same(base, b"nice") {
+        return NICE;
+    }
+    if same(base, b"nohup") {
+        return NOHUP;
+    }
+    if same(base, b"stdbuf") {
+        return STDBUF;
+    }
+    if same(base, b"sudo") {
+        return SUDO;
+    }
+    if same(base, b"xargs") {
+        return XARGS;
+    }
+    0
+}
+
+/// Whether a wrapper's option takes the next word as its value (the oracle's own rules).
+fn takes_value(kind: u8, lit: &[u8]) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if kind == ENV {
+        return same(lit, b"-u") || same(lit, b"--unset") || same(lit, b"-C") || same(lit, b"--chdir");
+    }
+    if kind == TIMEOUT {
+        return same(lit, b"-s") || same(lit, b"-k") || same(lit, b"--signal") || same(lit, b"--kill-after");
+    }
+    if kind == NICE {
+        return same(lit, b"-n") || same(lit, b"--adjustment");
+    }
+    if kind == STDBUF {
+        return same(lit, b"-i") || same(lit, b"-o") || same(lit, b"-e") || same(lit, b"--input")
+            || same(lit, b"--output") || same(lit, b"--error");
+    }
+    if kind == SUDO {
+        return same(lit, b"-u") || same(lit, b"-g") || same(lit, b"-h") || same(lit, b"-p") || same(lit, b"-C")
+            || same(lit, b"-D") || same(lit, b"-R") || same(lit, b"-T") || same(lit, b"-U") || same(lit, b"--user")
+            || same(lit, b"--group") || same(lit, b"--host") || same(lit, b"--prompt") || same(lit, b"--chdir");
+    }
+    if kind == XARGS {
+        return same(lit, b"-n") || same(lit, b"-P") || same(lit, b"-I") || same(lit, b"-L") || same(lit, b"-d")
+            || same(lit, b"-a") || same(lit, b"-s") || same(lit, b"-E") || same(lit, b"--max-args")
+            || same(lit, b"--max-procs") || same(lit, b"--delimiter") || same(lit, b"--arg-file")
+            || same(lit, b"--max-chars");
+    }
+    false
+}
+
+/// The part of a command name after its last `/`.
+fn base_of(name: &[u8]) -> &[u8]
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut cut: usize = 0;
+    let mut k: usize = 0;
+    while k < name.len() {
+        if name[k] == b'/' {
+            cut = k + 1;
+        }
+        k = k.saturating_add(1);
+    }
+    name.split_at(cut).1
+}
+
+/// Whether `lit` holds the byte `c` after its first byte.
+fn later_has(lit: &[u8], c: u8) -> bool
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut k: usize = 1;
+    while k < lit.len() {
+        if lit[k] == c {
+            return true;
+        }
+        k = k.saturating_add(1);
+    }
+    false
+}
+
+/// What bash passes on from an unquoted here-document body with no expansions: a backslash before `$`, a
+/// backquote or a backslash is dropped, and a backslash-newline disappears.
+fn unescape_heredoc(body: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < body.len() {
+        let c = body[i];
+        if c == b'\\' && i + 1 < body.len() {
+            let n = body[i + 1];
+            if n == b'$' || n == b'`' || n == b'\\' || n == b'\n' {
+                if n != b'\n' {
+                    out.push(n);
+                }
+                i = i.saturating_add(2);
+                continue;
+            }
+        }
+        out.push(c);
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+/// A here-document body with each line's leading tabs removed (for `<<-`).
+fn strip_line_tabs(body: &[u8]) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    let mut line_start = true;
+    for &c in body {
+        if line_start && c == b'\t' {
+            continue;
+        }
+        line_start = c == b'\n';
+        out.push(c);
+    }
+    out
+}
+
+// ---- the parser ----
+
+/// Why and where a command was refused.
+#[derive(Drop)]
+struct Refusal {
+    reason: u8,
+    at: usize,
+}
+
+/// One word: where it starts, and its value when it is a plain literal.
+struct Word {
+    start: usize,
+    plain: bool,
+    literal: Vec<u8>,
+}
+
+/// Dropping a `Word` drops its fields, with the heap's calls only (stated so that a limited function may drop
+/// one: a derived drop is opaque to a limit).
+impl Drop for Word {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// A here-document whose body has not been read yet.
+struct Heredoc {
+    id: u32,
+    delimiter: Vec<u8>,
+    quoted: bool,
+    strip_tabs: bool,
+    at: usize,
+    feeds_shell: bool,
+}
+
+/// Dropping a `Heredoc` drops its fields, with the heap's calls only (stated so that a limited function may drop
+/// one: a derived drop is opaque to a limit).
+impl Drop for Heredoc {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// What a redirection was.
+struct Redirect {
+    kind: u8,
+    /// For a here-string: its value, when it is a literal
+    text: Option<Vec<u8>>,
+    /// For a here-document: its id
+    heredoc: u32,
+}
+
+/// Dropping a `Redirect` drops its fields, with the heap's calls only (stated so that a limited function may drop
+/// one: a derived drop is opaque to a limit).
+impl Drop for Redirect {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+/// What a simple command's redirections say about its standard input.
+struct Stdin {
+    text: Option<Vec<u8>>,
+    heredoc: Option<u32>,
+    redirected: bool,
+}
+
+/// Dropping a `Stdin` drops its fields, with the heap's calls only (stated so that a limited function may drop
+/// one: a derived drop is opaque to a limit).
+impl Drop for Stdin {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+struct Parser {
+    s: Vec<u8>,
+    i: usize,
+    /// Offsets in refusals count from the outer command: this text starts at `base`
+    base: usize,
+    /// Functions defined so far: calling one runs its body, which is already listed
+    funcs: Vec<Vec<u8>>,
+    heredocs: Vec<Heredoc>,
+    next_id: u32,
+    had_expansion: bool,
+}
+
+/// Dropping a `Parser` drops its fields, with the heap's calls only (stated so that a limited function may drop
+/// one: a derived drop is opaque to a limit).
+impl Drop for Parser {
+    fn drop(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run };
+}
+
+impl Parser {
+    fn new(s: Vec<u8>, base: usize) -> Parser
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        Parser {
+            s,
+            i: 0,
+            base,
+            funcs: Vec::new(),
+            heredocs: Vec::new(),
+            next_id: 0,
+            had_expansion: false,
+        }
+    }
+
+    // ---- small helpers ----
+
+    fn refuse(&self, reason: u8, at: usize) -> Refusal
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        Refusal { reason, at: self.base.saturating_add(at) }
+    }
+
+    fn at_end(&self) -> bool
+        ensures { result ≡ false → self.now.i < length self.now.s }
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i >= self.s.len()
+    }
+
+    /// True when a turn of a loop that calls the parser left the position at or before `before`. Every such turn
+    /// reads input, so this never answers true on a command the reference reads. It makes each of those loops end
+    /// by construction: a command on which one would stall is refused instead.
+    fn stuck(&self, before: usize) -> bool
+        ensures { result ≡ false → before < self.now.i }
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i <= before
+    }
+
+    /// Byte `j` of the text, or 0 past its end (no comparison below is with 0).
+    fn byte(&self, j: usize) -> u8
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match self.s.get(j) {
+            Some(&c) => c,
+            None => 0,
+        }
+    }
+
+    fn peek(&self) -> u8
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.byte(self.i)
+    }
+
+    /// Bytes `from` to `to` of the text, clamped to it.
+    fn slice(&self, from: usize, to: usize) -> &[u8]
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let end = if to > self.s.len() { self.s.len() } else { to };
+        let start = if from > end { end } else { from };
+        self.s.split_at(end).0.split_at(start).1
+    }
+
+    fn peek1(&self) -> u8
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.byte(self.i.saturating_add(1))
+    }
+
+    fn starts_at(&self, j: usize, word: &[u8]) -> bool
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if j > self.s.len() {
+            return false;
+        }
+        self.s.split_at(j).1.starts_with(word)
+    }
+
+    fn starts(&self, word: &[u8]) -> bool
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.starts_at(self.i, word)
+    }
+
+    /// The first `c` at or after `from`.
+    fn find_byte(&self, from: usize, c: u8) -> Option<usize>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j = from;
+        while j < self.s.len() {
+            if self.s[j] == c {
+                return Some(j);
+            }
+            j = j.saturating_add(1);
+        }
+        None
+    }
+
+    fn add(names: &mut Vec<Vec<u8>>, name: &[u8])
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if !contains(names, name) {
+            names.push(copy_of(name));
+        }
+    }
+
+    /// Blanks, line continuations and a comment that starts at a word boundary (up to, not past, its newline).
+    fn skip_blanks(&mut self)
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        while !self.at_end() {
+            let c = self.peek();
+            if is_blank(c) {
+                self.i = self.i.saturating_add(1);
+            } else if c == b'\\' && self.peek1() == b'\n' {
+                self.i = self.i.saturating_add(2);
+            } else if c == b'#' {
+                // A comment runs up to, not past, its newline, and a newline is not blank,
+                // so the loop would stop there anyway
+                while !self.at_end() && self.peek() != b'\n' {
+                    self.i = self.i.saturating_add(1);
+                }
+                return;
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Consume a newline; any here-document bodies begin right after it.
+    fn newline(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i = self.i.saturating_add(1);
+        self.read_pending(depth, names)
+    }
+
+    /// Reads every pending here-document body, in order.
+    fn read_pending(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut pending = Vec::new();
+        std::mem::swap(&mut pending, &mut self.heredocs);
+        pending.reverse();
+        while let Some(h) = pending.pop() {
+            self.read_heredoc(depth, h, names)?;
+        }
+        Ok(())
+    }
+
+    fn skip_newlines(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        loop {
+            let before = self.i;
+            self.skip_blanks();
+            if self.peek() == b'\n' {
+                self.newline(depth, names)?;
+            } else {
+                return Ok(());
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    /// The end of the next word if it is a run of ordinary unquoted bytes (how reserved words must appear).
+    fn plain_word_end(&self) -> Option<usize>
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j = self.i;
+        while j < self.s.len() && !is_meta(self.s[j]) && !is_quoting(self.s[j]) {
+            j = j.saturating_add(1);
+        }
+        if j == self.i {
+            return None;
+        }
+        if j < self.s.len() && is_quoting(self.s[j]) {
+            return None;
+        }
+        Some(j)
+    }
+
+    fn at_reserved(&self, word: &[u8]) -> bool
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match self.plain_word_end() {
+            Some(end) => end.saturating_sub(self.i) == word.len() && self.starts(word),
+            None => false,
+        }
+    }
+
+    /// Whether the next plain word is a reserved word.
+    fn reserved_here(&self) -> bool
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        match self.plain_word_end() {
+            Some(end) => is_reserved(self.slice(self.i, end)),
+            None => false,
+        }
+    }
+
+    fn expect_reserved(&mut self, depth: u8, word: &[u8], names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.skip_newlines(depth, names)?;
+        if !self.at_reserved(word) {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        self.i = self.i.saturating_add(word.len());
+        Ok(())
+    }
+
+    // ---- lists, pipelines, commands ----
+
+    fn at_list_end(&self, ends: u16) -> bool
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.at_end() {
+            return true;
+        }
+        ((ends & END_PAREN) != 0 && self.starts(b")"))
+            || ((ends & END_DSEMI) != 0 && self.starts(b";;"))
+            || ((ends & END_SEMI_AMP) != 0 && self.starts(b";&"))
+            || ((ends & END_DSEMI_AMP) != 0 && self.starts(b";;&"))
+            || ((ends & END_BRACE) != 0 && self.at_reserved(b"}"))
+            || ((ends & END_THEN) != 0 && self.at_reserved(b"then"))
+            || ((ends & END_ELIF) != 0 && self.at_reserved(b"elif"))
+            || ((ends & END_ELSE) != 0 && self.at_reserved(b"else"))
+            || ((ends & END_FI) != 0 && self.at_reserved(b"fi"))
+            || ((ends & END_DO) != 0 && self.at_reserved(b"do"))
+            || ((ends & END_DONE) != 0 && self.at_reserved(b"done"))
+            || ((ends & END_ESAC) != 0 && self.at_reserved(b"esac"))
+    }
+
+    fn parse_list(&mut self, depth: u8, ends: u16, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        loop {
+            let before = self.i;
+            self.skip_newlines(depth, names)?;
+            if self.at_list_end(ends) {
+                return Ok(());
+            }
+            self.parse_and_or(depth, names)?;
+            self.skip_blanks();
+            if self.at_end() {
+                return Ok(());
+            }
+            let c = self.peek();
+            if c == b';' && !self.starts(b";;") && !self.starts(b";&") {
+                self.i = self.i.saturating_add(1);
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            if c == b'&' && !self.starts(b"&&") && !self.starts(b"&>") {
+                self.i = self.i.saturating_add(1);
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            if c == b'\n' {
+                self.newline(depth, names)?;
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            if self.at_list_end(ends) {
+                return Ok(());
+            }
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+    }
+
+    fn parse_and_or(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.parse_pipeline(depth, names)?;
+        loop {
+            let before = self.i;
+            self.skip_blanks();
+            if self.starts(b"&&") || self.starts(b"||") {
+                self.i = self.i.saturating_add(2);
+                self.skip_newlines(depth, names)?;
+                self.parse_pipeline(depth, names)?;
+            } else {
+                return Ok(());
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    fn parse_pipeline(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.skip_blanks();
+        if self.at_reserved(b"time") {
+            self.i = self.i.saturating_add(4);
+            self.skip_blanks();
+            if self.at_reserved(b"-p") {
+                self.i = self.i.saturating_add(2);
+            }
+            self.skip_blanks();
+        }
+        while self.at_reserved(b"!") {
+            let before = self.i;
+            self.i = self.i.saturating_add(1);
+            self.skip_blanks();
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+        self.parse_command(depth, names)?;
+        loop {
+            let before = self.i;
+            self.skip_blanks();
+            if self.starts(b"||") {
+                return Ok(());
+            }
+            if self.starts(b"|&") {
+                self.i = self.i.saturating_add(2);
+            } else if self.peek() == b'|' {
+                self.i = self.i.saturating_add(1);
+            } else {
+                return Ok(());
+            }
+            self.skip_newlines(depth, names)?;
+            self.parse_command(depth, names)?;
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    fn parse_command(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.skip_blanks();
+        if self.at_end() {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        if self.peek() == b'(' || self.reserved_here() {
+            if depth >= MAX_DEPTH {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let depth = depth + 1;
+            self.compound(depth, names)?;
+            return Ok(());
+        }
+        self.parse_simple(depth, names)
+    }
+
+    fn compound(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.starts(b"((") {
+            self.arith(depth, 2, names)?;
+            return self.redirections_after(depth, names);
+        }
+        if self.peek() == b'(' {
+            self.i = self.i.saturating_add(1);
+            self.parse_list(depth, END_PAREN, names)?;
+            if self.peek() != b')' {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            self.i = self.i.saturating_add(1);
+            return self.redirections_after(depth, names);
+        }
+        if self.at_reserved(b"{") {
+            self.i = self.i.saturating_add(1);
+            self.parse_list(depth, END_BRACE, names)?;
+            self.expect_reserved(depth, b"}", names)?;
+        } else if self.at_reserved(b"if") {
+            self.parse_if(depth, names)?;
+        } else if self.at_reserved(b"while") || self.at_reserved(b"until") {
+            self.i = self.i.saturating_add(5);
+            self.parse_list(depth, END_DO, names)?;
+            self.expect_reserved(depth, b"do", names)?;
+            self.parse_list(depth, END_DONE, names)?;
+            self.expect_reserved(depth, b"done", names)?;
+        } else if self.at_reserved(b"for") {
+            self.parse_for(depth, names)?;
+        } else if self.at_reserved(b"case") {
+            self.parse_case(depth, names)?;
+        } else if self.at_reserved(b"function") {
+            self.i = self.i.saturating_add(8);
+            self.skip_blanks();
+            let Some(end) = self.plain_word_end() else {
+                return Err(self.refuse(SYNTAX, self.i));
+            };
+            if self.reserved_here() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let name = copy_of(self.slice(self.i, end));
+            self.i = end;
+            self.skip_blanks();
+            if self.starts(b"()") {
+                self.i = self.i.saturating_add(2);
+            }
+            return self.function_body(depth, name, names);
+        } else if self.at_reserved(b"[[") {
+            self.parse_cond(depth, names)?;
+        } else {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        self.redirections_after(depth, names)
+    }
+
+    fn redirections_after(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        loop {
+            let before = self.i;
+            self.skip_blanks();
+            match self.try_redirection(depth, names)? {
+                Some(_) => {}
+                None => return Ok(()),
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    fn parse_if(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i = self.i.saturating_add(2);
+        self.parse_list(depth, END_THEN, names)?;
+        self.expect_reserved(depth, b"then", names)?;
+        self.parse_list(depth, END_ELIF | END_ELSE | END_FI, names)?;
+        loop {
+            let before = self.i;
+            self.skip_newlines(depth, names)?;
+            if self.at_reserved(b"elif") {
+                self.i = self.i.saturating_add(4);
+                self.parse_list(depth, END_THEN, names)?;
+                self.expect_reserved(depth, b"then", names)?;
+                self.parse_list(depth, END_ELIF | END_ELSE | END_FI, names)?;
+            } else if self.at_reserved(b"else") {
+                self.i = self.i.saturating_add(4);
+                self.parse_list(depth, END_FI, names)?;
+                return self.expect_reserved(depth, b"fi", names);
+            } else {
+                return self.expect_reserved(depth, b"fi", names);
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    fn parse_for(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i = self.i.saturating_add(3);
+        self.skip_blanks();
+        if self.starts(b"((") {
+            self.arith(depth, 2, names)?;
+        } else {
+            let Some(end) = self.plain_word_end() else {
+                return Err(self.refuse(SYNTAX, self.i));
+            };
+            if !is_name_start(self.byte(self.i)) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let mut k = self.i;
+            while k < end {
+                if !is_name_byte(self.byte(k)) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                k = k.saturating_add(1);
+            }
+            self.i = end;
+            self.skip_newlines(depth, names)?;
+            if self.at_reserved(b"in") {
+                self.i = self.i.saturating_add(2);
+                loop {
+                    let before = self.i;
+                    self.skip_blanks();
+                    if self.at_end() || self.peek() == b';' || self.peek() == b'\n' {
+                        break;
+                    }
+                    if is_meta(self.peek()) {
+                        return Err(self.refuse(SYNTAX, self.i));
+                    }
+                    let _ = self.read_word(depth, names)?;
+                    if self.stuck(before) {
+                        return Err(self.refuse(SYNTAX, self.i));
+                    }
+                }
+            }
+        }
+        self.skip_blanks();
+        if self.peek() == b';' {
+            self.i = self.i.saturating_add(1);
+        }
+        self.parse_list(depth, END_DO, names)?;
+        self.expect_reserved(depth, b"do", names)?;
+        self.parse_list(depth, END_DONE, names)?;
+        self.expect_reserved(depth, b"done", names)
+    }
+
+    fn parse_case(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i = self.i.saturating_add(4);
+        self.skip_blanks();
+        if self.at_end() || is_meta(self.peek()) {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let _ = self.read_word(depth, names)?;
+        self.skip_newlines(depth, names)?;
+        if !self.at_reserved(b"in") {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        self.i = self.i.saturating_add(2);
+        loop {
+            let before = self.i;
+            self.skip_newlines(depth, names)?;
+            if self.at_reserved(b"esac") {
+                self.i = self.i.saturating_add(4);
+                return Ok(());
+            }
+            if self.peek() == b'(' {
+                self.i = self.i.saturating_add(1);
+            }
+            loop {
+                let before = self.i;
+                self.skip_blanks();
+                if self.at_end() || is_meta(self.peek()) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                let _ = self.read_word(depth, names)?;
+                self.skip_blanks();
+                if self.peek() == b'|' {
+                    self.i = self.i.saturating_add(1);
+                    if self.stuck(before) {
+                        return Err(self.refuse(SYNTAX, self.i));
+                    }
+                    continue;
+                }
+                break;
+            }
+            if self.peek() != b')' {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            self.i = self.i.saturating_add(1);
+            self.parse_list(depth, END_DSEMI | END_SEMI_AMP | END_DSEMI_AMP | END_ESAC, names)?;
+            self.skip_blanks();
+            if self.starts(b";;&") {
+                self.i = self.i.saturating_add(3);
+            } else if self.starts(b";;") || self.starts(b";&") {
+                self.i = self.i.saturating_add(2);
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    fn function_body(&mut self, depth: u8, name: Vec<u8>, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if !contains(&self.funcs, name.as_slice()) {
+            self.funcs.push(name);
+        }
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let depth = depth + 1;
+        self.skip_newlines(depth, names)?;
+        let opens = self.at_reserved(b"{") || self.peek() == b'(' || self.at_reserved(b"if")
+            || self.at_reserved(b"while") || self.at_reserved(b"until") || self.at_reserved(b"for")
+            || self.at_reserved(b"case") || self.at_reserved(b"[[");
+        if !opens {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        self.parse_command(depth, names)?;
+        Ok(())
+    }
+
+    /// `[[ ... ]]`: words and operators up to `]]`; `<` and `>` compare here, and `=~` takes a regex.
+    fn parse_cond(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i = self.i.saturating_add(2);
+        loop {
+            let before = self.i;
+            self.skip_newlines(depth, names)?;
+            if self.at_end() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            if self.at_reserved(b"]]") {
+                self.i = self.i.saturating_add(2);
+                return Ok(());
+            }
+            let c = self.peek();
+            if self.starts(b"&&") || self.starts(b"||") {
+                self.i = self.i.saturating_add(2);
+            } else if c == b'(' || c == b')' || c == b'<' || c == b'>' || c == b'!' {
+                self.i = self.i.saturating_add(1);
+            } else if self.at_reserved(b"=~") {
+                self.i = self.i.saturating_add(2);
+                self.skip_blanks();
+                self.read_regex(depth, names)?;
+            } else if is_meta(c) {
+                return Err(self.refuse(SYNTAX, self.i));
+            } else {
+                let _ = self.read_word(depth, names)?;
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    /// The right side of `=~`: one word, in which unquoted parentheses and `|` nest.
+    fn read_regex(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut nest: usize = 0;
+        let start = self.i;
+        let mut scratch = Vec::new();
+        while !self.at_end() {
+            let before = self.i;
+            let c = self.peek();
+            if nest == 0 && (is_blank(c) || c == b'\n') {
+                break;
+            }
+            if c == b'(' {
+                nest = nest.saturating_add(1);
+                self.i = self.i.saturating_add(1);
+            } else if c == b')' {
+                if nest == 0 {
+                    break;
+                }
+                nest -= 1;
+                self.i = self.i.saturating_add(1);
+            } else if c == b'|' || c == b'<' || c == b'>' || c == b'&' || c == b';' {
+                if nest == 0 {
+                    break;
+                }
+                self.i = self.i.saturating_add(1);
+            } else {
+                let _ = self.word_piece(depth, &mut scratch, names)?;
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+        if self.i == start || nest != 0 {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        Ok(())
+    }
+
+    /// An arithmetic `((...))` or `$((...))` (`open` is 2 or 3 bytes): an expression, in which substitutions still
+    /// run commands.
+    fn arith(&mut self, depth: u8, open: usize, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let depth = depth + 1;
+        self.i = self.i.saturating_add(open);
+        let mut nest: usize = 0;
+        loop {
+            let before = self.i;
+            if self.at_end() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            if nest == 0 && self.starts(b"))") {
+                self.i = self.i.saturating_add(2);
+                return Ok(());
+            }
+            let c = self.peek();
+            if c == b'`' || (c == b'$' && (self.peek1() == b'(' || self.peek1() == b'{')) {
+                let _ = self.dollar_or_backtick(depth, true, names)?;
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            if c == b'\'' || c == b'"' || c == b'\\' {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            if c == b'(' {
+                nest = nest.saturating_add(1);
+            } else if c == b')' {
+                if nest == 0 {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                nest -= 1;
+            }
+            self.i = self.i.saturating_add(1);
+        }
+    }
+
+    // ---- simple commands ----
+
+    fn parse_simple(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut words: Vec<Word> = Vec::new();
+        let mut stdin = Stdin { text: None, heredoc: None, redirected: false };
+        loop {
+            let before = self.i;
+            self.skip_blanks();
+            if self.at_end() {
+                break;
+            }
+            let c = self.peek();
+            if c == b';' || c == b'|' || c == b'\n' || c == b')' || (c == b'&' && self.peek1() != b'>') {
+                break;
+            }
+            if c == b'(' {
+                if words.len() == 1 && words[0].plain && self.function_parens() {
+                    let name = copy_of(words[0].literal.as_slice());
+                    return self.function_body(depth, name, names);
+                }
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            if (c == b'<' || c == b'>') && self.peek1() == b'(' {
+                let w = self.process_subst(depth, names)?;
+                words.push(w);
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            match self.try_redirection(depth, names)? {
+                Some(r) => {
+                    // Taken apart by a pattern that names every field (its drop is written)
+                    let Redirect { kind, text, heredoc } = r;
+                    if kind == REDIRECT_HERESTRING {
+                        stdin.text = text;
+                    } else if kind == REDIRECT_HEREDOC {
+                        stdin.heredoc = Some(heredoc);
+                    } else if kind == REDIRECT_STDIN {
+                        stdin.redirected = true;
+                    }
+                    if self.stuck(before) {
+                        return Err(self.refuse(SYNTAX, self.i));
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            if words.len() == 0 && self.assignment(depth, names)? {
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            let w = self.read_word(depth, names)?;
+            words.push(w);
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+        if words.len() > 0 {
+            self.command_words(depth, words.as_slice(), &stdin, names)?;
+        }
+        Ok(())
+    }
+
+    /// After a lone word: `(` blanks `)` makes it a function definition.
+    fn function_parens(&mut self) -> bool
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j = self.i.saturating_add(1);
+        while j < self.s.len() && is_blank(self.s[j]) {
+            j = j.saturating_add(1);
+        }
+        if j < self.s.len() && self.s[j] == b')' {
+            self.i = j.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// `NAME=word`, `NAME+=word` or `NAME=(words)` before the command word.
+    fn assignment(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<bool, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j = self.i;
+        if j >= self.s.len() || !is_name_start(self.s[j]) {
+            return Ok(false);
+        }
+        while j < self.s.len() && is_name_byte(self.s[j]) {
+            j = j.saturating_add(1);
+        }
+        if self.starts_at(j, b"+=") {
+            j = j.saturating_add(2);
+        } else if j < self.s.len() && self.s[j] == b'=' {
+            j = j.saturating_add(1);
+        } else {
+            return Ok(false);
+        }
+        self.i = j;
+        if self.peek() == b'(' {
+            self.i = self.i.saturating_add(1);
+            loop {
+                let before = self.i;
+                self.skip_newlines(depth, names)?;
+                if self.at_end() {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                if self.peek() == b')' {
+                    self.i = self.i.saturating_add(1);
+                    break;
+                }
+                if is_meta(self.peek()) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                let _ = self.read_word(depth, names)?;
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+            }
+            return Ok(true);
+        }
+        if !self.at_end() && !is_meta(self.peek()) {
+            let _ = self.read_word(depth, names)?;
+        }
+        Ok(true)
+    }
+
+    fn process_subst(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<Word, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let start = self.i;
+        self.i = self.i.saturating_add(2);
+        self.nested_list(depth, names)?;
+        Ok(Word { start, plain: false, literal: Vec::new() })
+    }
+
+    /// The redirection operator at `j`, as its length, or 0. `&>` and `&>>` only count with no fd digits before.
+    fn redirect_op(&self, j: usize, digits: bool) -> usize
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if self.starts_at(j, b"<<<") || self.starts_at(j, b"<<-") {
+            return 3;
+        }
+        if self.starts_at(j, b"<<") || self.starts_at(j, b"<>") || self.starts_at(j, b"<&") || self.starts_at(j, b">&")
+            || self.starts_at(j, b">>") || self.starts_at(j, b">|")
+        {
+            return 2;
+        }
+        if !digits && self.starts_at(j, b"&>>") {
+            return 3;
+        }
+        if !digits && self.starts_at(j, b"&>") {
+            return 2;
+        }
+        if self.starts_at(j, b"<") || self.starts_at(j, b">") {
+            return 1;
+        }
+        0
+    }
+
+    /// A redirection here, if there is one.
+    fn try_redirection(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<Option<Redirect>, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j = self.i;
+        while j < self.s.len() && self.s[j] >= b'0' && self.s[j] <= b'9' {
+            j = j.saturating_add(1);
+        }
+        if j < self.s.len() && self.s[j] == b'{' && j == self.i {
+            return Ok(None);
+        }
+        let digits = j != self.i;
+        let op_len = self.redirect_op(j, digits);
+        if op_len == 0 {
+            return Ok(None);
+        }
+        let fd_is_stdin = !digits || (j == self.i.saturating_add(1) && self.byte(self.i) == b'0');
+        let heredoc = self.starts_at(j, b"<<") && !self.starts_at(j, b"<<<");
+        let strip_tabs = self.starts_at(j, b"<<-");
+        let herestring = self.starts_at(j, b"<<<");
+        let reads_stdin = (self.starts_at(j, b"<") && op_len == 1) || self.starts_at(j, b"<>");
+        self.i = j.saturating_add(op_len);
+        self.skip_blanks();
+        if self.at_end() || is_meta(self.peek()) {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        if heredoc {
+            let id = self.heredoc_start(strip_tabs)?;
+            return Ok(Some(Redirect { kind: REDIRECT_HEREDOC, text: None, heredoc: id }));
+        }
+        let w = self.read_word(depth, names)?;
+        if herestring {
+            let Word { start: _, plain, literal } = w;
+            let text = if plain { Some(literal) } else { None };
+            return Ok(Some(Redirect { kind: REDIRECT_HERESTRING, text, heredoc: 0 }));
+        }
+        if reads_stdin && fd_is_stdin {
+            return Ok(Some(Redirect { kind: REDIRECT_STDIN, text: None, heredoc: 0 }));
+        }
+        Ok(Some(Redirect { kind: REDIRECT_OTHER, text: None, heredoc: 0 }))
+    }
+
+    /// `<<WORD`: the body starts after the next newline. Any quoting in WORD makes the body literal.
+    fn heredoc_start(&mut self, strip_tabs: bool) -> Result<u32, Refusal>
+        spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let start = self.i;
+        let mut value = Vec::new();
+        let mut quoted = false;
+        while !self.at_end() && !is_meta(self.peek()) {
+            let c = self.peek();
+            if c == b'\'' {
+                let Some(end) = self.find_byte(self.i.saturating_add(1), b'\'') else {
+                    return Err(self.refuse(SYNTAX, self.i));
+                };
+                if end < self.i {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                let mut k = self.i.saturating_add(1);
+                while k < end {
+                    value.push(self.byte(k));
+                    k = k.saturating_add(1);
+                }
+                self.i = end.saturating_add(1);
+                quoted = true;
+            } else if c == b'"' {
+                let Some(end) = self.find_byte(self.i.saturating_add(1), b'"') else {
+                    return Err(self.refuse(SYNTAX, self.i));
+                };
+                if end < self.i {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                let mut k = self.i.saturating_add(1);
+                while k < end {
+                    let d = self.byte(k);
+                    if d == b'$' || d == b'`' || d == b'\\' {
+                        return Err(self.refuse(SYNTAX, self.i));
+                    }
+                    value.push(d);
+                    k = k.saturating_add(1);
+                }
+                self.i = end.saturating_add(1);
+                quoted = true;
+            } else if c == b'\\' {
+                if self.i.saturating_add(1) >= self.s.len() {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                value.push(self.s[self.i.saturating_add(1)]);
+                self.i = self.i.saturating_add(2);
+                quoted = true;
+            } else if c == b'$' || c == b'`' {
+                return Err(self.refuse(SYNTAX, self.i));
+            } else {
+                value.push(c);
+                self.i = self.i.saturating_add(1);
+            }
+        }
+        if value.len() == 0 {
+            return Err(self.refuse(SYNTAX, start));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.heredocs.push(Heredoc { id, delimiter: value, quoted, strip_tabs, at: start, feeds_shell: false });
+        Ok(id)
+    }
+
+    /// The body: lines up to one that equals the delimiter (tabs stripped with `<<-`), or to the end.
+    fn read_heredoc(&mut self, depth: u8, h: Heredoc, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let body_start = self.i;
+        let mut body_end;
+        loop {
+            let before = self.i;
+            if self.at_end() {
+                body_end = self.i;
+                break;
+            }
+            let eol = self.find_byte(self.i, b'\n');
+            let line_end = match eol {
+                Some(e) => e,
+                None => self.s.len(),
+            };
+            let mut from = self.i;
+            if h.strip_tabs {
+                while from < line_end && self.byte(from) == b'\t' {
+                    from = from.saturating_add(1);
+                }
+            }
+            let is_delimiter = line_end >= from && line_end - from == h.delimiter.len()
+                && self.starts_at(from, h.delimiter.as_slice());
+            let next = match eol {
+                Some(e) => e.saturating_add(1),
+                None => line_end,
+            };
+            if is_delimiter {
+                body_end = self.i;
+                self.i = next;
+                break;
+            }
+            self.i = next;
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+        if body_end < body_start {
+            body_end = body_start;
+        }
+        let raw = copy_of(self.slice(body_start, body_end));
+        let body = if h.strip_tabs { strip_line_tabs(raw.as_slice()) } else { raw };
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, h.at));
+        }
+        if !h.quoted {
+            let mut sub = Parser::new(copy_of(body.as_slice()), self.base.saturating_add(body_start));
+            sub.funcs = copy_list(&self.funcs);
+            sub.double_quoted_body(depth + 1, names)?;
+            if h.feeds_shell && sub.had_expansion {
+                return Err(self.refuse(DYNAMIC, h.at));
+            }
+        }
+        if h.feeds_shell {
+            let script = if h.quoted { body } else { unescape_heredoc(body.as_slice()) };
+            self.run_script(depth, script, self.base.saturating_add(body_start), names)?;
+        }
+        Ok(())
+    }
+
+    /// An unquoted here-document body: like the inside of double quotes, with `"` an ordinary byte.
+    fn double_quoted_body(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.had_expansion = false;
+        while !self.at_end() {
+            let before = self.i;
+            let c = self.peek();
+            if c == b'\\' {
+                self.i = self.i.saturating_add(2);
+            } else if c == b'$' || c == b'`' {
+                self.had_expansion = true;
+                let _ = self.dollar_or_backtick(depth, true, names)?;
+            } else {
+                self.i = self.i.saturating_add(1);
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- words ----
+
+    fn read_word(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<Word, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let start = self.i;
+        let mut literal = Vec::new();
+        let mut plain = true;
+        if self.at_end() || is_meta(self.peek()) {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let mut first = true;
+        while !self.at_end() && !is_meta(self.peek()) {
+            let before = self.i;
+            if first && self.peek() == b'~' {
+                plain = false;
+            }
+            first = false;
+            if !self.word_piece(depth, &mut literal, names)? {
+                plain = false;
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+        Ok(Word { start, plain, literal })
+    }
+
+    /// One piece of a word: appends its literal value and answers true, or answers false when the piece is not a
+    /// plain literal (an expansion, a glob, a brace expansion).
+    fn word_piece(&mut self, depth: u8, literal: &mut Vec<u8>, names: &mut Vec<Vec<u8>>) -> Result<bool, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let c = self.peek();
+        if c == b'\\' {
+            if self.peek1() == b'\n' {
+                self.i = self.i.saturating_add(2);
+                return Ok(true);
+            }
+            if self.i.saturating_add(1) >= self.s.len() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            literal.push(self.s[self.i.saturating_add(1)]);
+            self.i = self.i.saturating_add(2);
+            return Ok(true);
+        }
+        if c == b'\'' {
+            let Some(end) = self.find_byte(self.i.saturating_add(1), b'\'') else {
+                return Err(self.refuse(SYNTAX, self.i));
+            };
+            let mut k = self.i.saturating_add(1);
+            while k < end {
+                literal.push(self.byte(k));
+                k = k.saturating_add(1);
+            }
+            self.i = end.saturating_add(1);
+            return Ok(true);
+        }
+        if c == b'"' {
+            return self.double_quoted(depth, literal, names);
+        }
+        if c == b'$' || c == b'`' {
+            return self.dollar_or_backtick(depth, false, names);
+        }
+        if c == b'{' && self.brace_expansion() {
+            self.i = self.i.saturating_add(1);
+            return Ok(false);
+        }
+        if c == b'*' || c == b'?' || c == b'[' {
+            if c == b'[' && (self.i.saturating_add(1) >= self.s.len() || is_meta(self.s[self.i.saturating_add(1)])) {
+                literal.push(c);
+                self.i = self.i.saturating_add(1);
+                return Ok(true);
+            }
+            self.i = self.i.saturating_add(1);
+            return Ok(false);
+        }
+        literal.push(c);
+        self.i = self.i.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Whether the unquoted `{` here starts a brace expansion: a matching `}` in the same word with an unquoted
+    /// comma or `..` between them at the outer level.
+    fn brace_expansion(&self) -> bool
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut j = self.i.saturating_add(1);
+        let mut nest: usize = 0;
+        let mut found = false;
+        while j < self.s.len() && !is_meta(self.s[j]) {
+            let c = self.s[j];
+            if c == b'\\' {
+                j = j.saturating_add(2);
+                continue;
+            }
+            if c == b'\'' || c == b'"' {
+                match self.find_byte(j.saturating_add(1), c) {
+                    Some(end) if end >= j => {
+                        j = end.saturating_add(1);
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            if c == b'{' {
+                nest = nest.saturating_add(1);
+            } else if c == b'}' {
+                if nest == 0 {
+                    return found;
+                }
+                nest -= 1;
+            } else if nest == 0 && (c == b',' || self.starts_at(j, b"..")) {
+                found = true;
+            }
+            j = j.saturating_add(1);
+        }
+        false
+    }
+
+    fn double_quoted(&mut self, depth: u8, literal: &mut Vec<u8>, names: &mut Vec<Vec<u8>>) -> Result<bool, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let depth = depth + 1;
+        self.i = self.i.saturating_add(1);
+        let mut plain = true;
+        loop {
+            let before = self.i;
+            if self.at_end() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let c = self.peek();
+            if c == b'"' {
+                self.i = self.i.saturating_add(1);
+                return Ok(plain);
+            }
+            if c == b'\\' {
+                if self.i.saturating_add(1) >= self.s.len() {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                let n = self.s[self.i.saturating_add(1)];
+                if n == b'$' || n == b'`' || n == b'"' || n == b'\\' || n == b'\n' {
+                    if n != b'\n' {
+                        literal.push(n);
+                    }
+                } else {
+                    literal.push(c);
+                    literal.push(n);
+                }
+                self.i = self.i.saturating_add(2);
+                continue;
+            }
+            if c == b'$' || c == b'`' {
+                if !self.dollar_or_backtick(depth, true, names)? {
+                    plain = false;
+                }
+                if self.stuck(before) {
+                    return Err(self.refuse(SYNTAX, self.i));
+                }
+                continue;
+            }
+            literal.push(c);
+            self.i = self.i.saturating_add(1);
+        }
+    }
+
+    /// `$...` or a backquote. Answers true only for a lone `$` (a literal byte).
+    fn dollar_or_backtick(&mut self, depth: u8, in_quotes: bool, names: &mut Vec<Vec<u8>>) -> Result<bool, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let c = self.peek();
+        if c == b'`' {
+            self.backtick(depth, names)?;
+            return Ok(false);
+        }
+        let has_next = self.i.saturating_add(1) < self.s.len();
+        let n = self.peek1();
+        if self.starts(b"$((") {
+            self.arith(depth, 3, names)?;
+            return Ok(false);
+        }
+        if has_next && n == b'(' {
+            self.i = self.i.saturating_add(2);
+            self.nested_list(depth, names)?;
+            return Ok(false);
+        }
+        if has_next && n == b'{' {
+            self.brace_param(depth, names)?;
+            return Ok(false);
+        }
+        if has_next && n == b'\'' && !in_quotes {
+            self.ansi_c()?;
+            return Ok(false);
+        }
+        if has_next && n == b'"' && !in_quotes {
+            self.i = self.i.saturating_add(1);
+            let mut scratch = Vec::new();
+            let _ = self.double_quoted(depth, &mut scratch, names)?;
+            return Ok(false);
+        }
+        let special = n == b'@' || n == b'*' || n == b'#' || n == b'?' || n == b'$' || n == b'!' || n == b'-';
+        if has_next && (is_name_start(n) || (n >= b'0' && n <= b'9') || special) {
+            self.i = self.i.saturating_add(2);
+            if is_name_start(n) {
+                while !self.at_end() && is_name_byte(self.peek()) {
+                    self.i = self.i.saturating_add(1);
+                }
+            }
+            return Ok(false);
+        }
+        self.i = self.i.saturating_add(1);
+        Ok(true)
+    }
+
+    fn ansi_c(&mut self) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.i = self.i.saturating_add(2);
+        loop {
+            if self.at_end() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let c = self.peek();
+            if c == b'\\' {
+                self.i = self.i.saturating_add(2);
+                continue;
+            }
+            self.i = self.i.saturating_add(1);
+            if c == b'\'' {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `${...}`: to the matching brace, reading quotes and substitutions inside (a default can run commands).
+    fn brace_param(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let depth = depth + 1;
+        self.i = self.i.saturating_add(2);
+        loop {
+            let before = self.i;
+            if self.at_end() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let c = self.peek();
+            if c == b'}' {
+                self.i = self.i.saturating_add(1);
+                return Ok(());
+            }
+            if c == b'\\' {
+                self.i = self.i.saturating_add(2);
+            } else if c == b'\'' {
+                let Some(end) = self.find_byte(self.i.saturating_add(1), b'\'') else {
+                    return Err(self.refuse(SYNTAX, self.i));
+                };
+                self.i = end.saturating_add(1);
+            } else if c == b'"' {
+                let mut scratch = Vec::new();
+                let _ = self.double_quoted(depth, &mut scratch, names)?;
+            } else if c == b'$' || c == b'`' {
+                let _ = self.dollar_or_backtick(depth, true, names)?;
+            } else {
+                self.i = self.i.saturating_add(1);
+            }
+            if self.stuck(before) {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+        }
+    }
+
+    /// A backquoted command: its text, with `\$`, `` \` `` and `\\` unescaped, is parsed as a list.
+    fn backtick(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let start = self.i;
+        self.i = self.i.saturating_add(1);
+        let mut inner = Vec::new();
+        loop {
+            if self.at_end() {
+                return Err(self.refuse(SYNTAX, self.i));
+            }
+            let c = self.peek();
+            if c == b'`' {
+                self.i = self.i.saturating_add(1);
+                break;
+            }
+            let n = self.peek1();
+            if c == b'\\' && (n == b'$' || n == b'`' || n == b'\\') {
+                inner.push(n);
+                self.i = self.i.saturating_add(2);
+                continue;
+            }
+            inner.push(c);
+            self.i = self.i.saturating_add(1);
+        }
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, start));
+        }
+        let at = self.base.saturating_add(start);
+        let mut sub = Parser::new(inner, at);
+        sub.funcs = copy_list(&self.funcs);
+        match sub.parse_script(depth + 1, names) {
+            Ok(()) => Ok(()),
+            Err(r) => Err(Refusal { reason: r.reason, at }),
+        }
+    }
+
+    /// A command list that runs to `)`, as in `$(...)`, `<(...)` and `>(...)`.
+    fn nested_list(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        let depth = depth + 1;
+        self.parse_list(depth, END_PAREN, names)?;
+        if !self.starts(b")") {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        self.i = self.i.saturating_add(1);
+        Ok(())
+    }
+
+    // ---- what a command runs ----
+
+    fn command_words(&mut self, depth: u8, words: &[Word], stdin: &Stdin, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if words.len() == 0 {
+            return Ok(());
+        }
+        if depth >= MAX_DEPTH {
+            return Err(self.refuse(SYNTAX, words[0].start));
+        }
+        let depth = depth + 1;
+        self.command_words_in(depth, words, stdin, names)?;
+        Ok(())
+    }
+
+    fn command_words_in(&mut self, depth: u8, words: &[Word], stdin: &Stdin, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let Some(w0) = words.first() else {
+            return Ok(());
+        };
+        if !w0.plain {
+            return Err(self.refuse(DYNAMIC, w0.start));
+        }
+        let name = w0.literal.as_slice();
+        if contains(&self.funcs, name) {
+            return Ok(());
+        }
+        if is_forbidden(name) {
+            return Err(self.refuse(FORBIDDEN, w0.start));
+        }
+        Parser::add(names, name);
+        let base = base_of(name);
+        let rest = words.split_at(1).1;
+        let kind = wrapper_kind(base);
+        let no_stdin = Stdin { text: None, heredoc: None, redirected: false };
+        if kind != 0 {
+            if let Some(k) = self.unwrap(kind, rest)? {
+                if k < rest.len() {
+                    return self.command_words(depth, rest.split_at(k).1, stdin, names);
+                }
+            }
+            return Ok(());
+        }
+        if same(base, b"find") {
+            let mut j: usize = 0;
+            while j < rest.len() {
+                let lit = rest[j].literal.as_slice();
+                let opens = rest[j].plain
+                    && (same(lit, b"-exec") || same(lit, b"-execdir") || same(lit, b"-ok") || same(lit, b"-okdir"));
+                if opens {
+                    let mut k = j.saturating_add(1);
+                    while k < rest.len()
+                        && !(rest[k].plain && (same(rest[k].literal.as_slice(), b";") || same(rest[k].literal.as_slice(), b"+")))
+                    {
+                        k = k.saturating_add(1);
+                    }
+                    if k > j.saturating_add(1) {
+                        let inner = rest.split_at(k).0.split_at(j.saturating_add(1)).1;
+                        self.command_words(depth, inner, &no_stdin, names)?;
+                    }
+                    j = k;
+                }
+                j = j.saturating_add(1);
+            }
+            return Ok(());
+        }
+        if same(base, b"exec") {
+            let mut k: usize = 0;
+            while k < rest.len() && rest[k].plain && rest[k].literal.as_slice().starts_with(b"-") {
+                k = k.saturating_add(if same(rest[k].literal.as_slice(), b"-a") { 2 } else { 1 });
+            }
+            if k < rest.len() {
+                return self.command_words(depth, rest.split_at(k).1, stdin, names);
+            }
+            return Ok(());
+        }
+        if same(base, b"command") {
+            let mut k: usize = 0;
+            while k < rest.len() && rest[k].plain && rest[k].literal.as_slice().starts_with(b"-") {
+                let lit = rest[k].literal.as_slice();
+                if same(lit, b"-v") || same(lit, b"-V") {
+                    return Ok(());
+                }
+                k = k.saturating_add(1);
+            }
+            if k < rest.len() {
+                return self.command_words(depth, rest.split_at(k).1, stdin, names);
+            }
+            return Ok(());
+        }
+        if is_shell(base) {
+            return self.shell(depth, rest, w0.start, stdin, names);
+        }
+        Ok(())
+    }
+
+    /// Where the program inside a wrapper starts, by the oracle's option rules, or none.
+    fn unwrap(&self, kind: u8, rest: &[Word]) -> Result<Option<usize>, Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut k: usize = 0;
+        while k < rest.len() {
+            if !rest[k].plain {
+                return Err(self.refuse(DYNAMIC, rest[k].start));
+            }
+            let lit = rest[k].literal.as_slice();
+            if kind == NOHUP {
+                return Ok(Some(if same(lit, b"--") { k.saturating_add(1) } else { k }));
+            }
+            if kind == ENV && (same(lit, b"-S") || same(lit, b"--split-string") || lit.starts_with(b"--split-string=")) {
+                return Err(self.refuse(DYNAMIC, rest[k].start));
+            }
+            if kind == SUDO && (same(lit, b"-s") || same(lit, b"-i") || same(lit, b"--shell") || same(lit, b"--login")) {
+                return Err(self.refuse(HIDDEN, rest[k].start));
+            }
+            if takes_value(kind, lit) {
+                k = k.saturating_add(2);
+            } else if same(lit, b"--") {
+                return Ok(Some(if kind == TIMEOUT { k.saturating_add(2) } else { k.saturating_add(1) }));
+            } else if lit.starts_with(b"-") && lit.len() > 1 {
+                k = k.saturating_add(1);
+            } else if kind == ENV && later_has(lit, b'=') || (kind == ENV && lit.len() > 0 && lit[0] == b'=') {
+                k = k.saturating_add(1);
+            } else if kind == TIMEOUT {
+                return Ok(Some(k.saturating_add(1)));
+            } else {
+                return Ok(Some(k));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A shell runs `-c STRING`, a script file (allowed: the policy decides about running scripts), or its standard
+    /// input, which must be a literal here-document or here-string on this command.
+    fn shell(&mut self, depth: u8, rest: &[Word], at: usize, stdin: &Stdin, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        let mut k: usize = 0;
+        while k < rest.len() {
+            if !rest[k].plain {
+                return Err(self.refuse(DYNAMIC, rest[k].start));
+            }
+            let lit = rest[k].literal.as_slice();
+            if lit.starts_with(b"--") {
+                k = k.saturating_add(1);
+            } else if lit.starts_with(b"-") && later_has(lit, b'c') {
+                if k + 1 < rest.len() {
+                    if !rest[k + 1].plain {
+                        return Err(self.refuse(DYNAMIC, rest[k + 1].start));
+                    }
+                    let script = copy_of(rest[k + 1].literal.as_slice());
+                    let at_script = self.base.saturating_add(rest[k + 1].start);
+                    self.run_script(depth, script, at_script, names)?;
+                }
+                return Ok(());
+            } else if lit.starts_with(b"-") {
+                k = k.saturating_add(1);
+            } else {
+                return Ok(());
+            }
+        }
+        if let Some(id) = stdin.heredoc {
+            let mut h: usize = 0;
+            while h < self.heredocs.len() {
+                if self.heredocs[h].id == id {
+                    self.heredocs[h].feeds_shell = true;
+                }
+                h = h.saturating_add(1);
+            }
+            return Ok(());
+        }
+        if let Some(text) = &stdin.text {
+            let script = copy_of(text.as_slice());
+            return self.run_script(depth, script, self.base.saturating_add(at), names);
+        }
+        Err(self.refuse(HIDDEN, at))
+    }
+
+    fn run_script(&mut self, depth: u8, script: Vec<u8>, at: usize, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        if depth >= MAX_DEPTH {
+            return Err(Refusal { reason: SYNTAX, at });
+        }
+        let mut sub = Parser::new(script, at);
+        match sub.parse_script(depth + 1, names) {
+            Ok(()) => Ok(()),
+            Err(r) => Err(Refusal { reason: r.reason, at }),
+        }
+    }
+
+    fn parse_script(&mut self, depth: u8, names: &mut Vec<Vec<u8>>) -> Result<(), Refusal>
+        spec { λ run. limited_to (λ _ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+    {
+        self.parse_list(depth, 0, names)?;
+        if !self.at_end() {
+            return Err(self.refuse(SYNTAX, self.i));
+        }
+        self.read_pending(depth, names)
+    }
+}
+
+/// Every command `command` can run, or why it is refused.
+fn check(command: &[u8]) -> Result<Vec<Vec<u8>>, Refusal>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut names = Vec::new();
+    let mut parser = Parser::new(copy_of(command), 0);
+    parser.parse_script(0, &mut names)?;
+    Ok(names)
+}
+
+// ---- the protocol ----
+
+fn push_u64(out: &mut Vec<u8>, n: u64)
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut rest = n;
+    let mut k: usize = 0;
+    while k < 8 {
+        out.push((rest % 256) as u8);
+        rest /= 256;
+        k = k.saturating_add(1);
+    }
+}
+
+/// The reply to one command, given the allowlist.
+fn reply_to(command: &[u8], allow: &Vec<Vec<u8>>) -> Vec<u8>
+    spec { λ run. limited_to (λ _ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut out = Vec::new();
+    match check(command) {
+        Ok(names) => {
+            let mut all = true;
+            let mut k: usize = 0;
+            while k < names.len() {
+                if !contains(allow, names[k].as_slice()) {
+                    all = false;
+                }
+                k = k.saturating_add(1);
+            }
+            out.push(if all { b'A' } else { b'D' });
+            push_u64(&mut out, names.len() as u64);
+            let mut j: usize = 0;
+            while j < names.len() {
+                push_u64(&mut out, names[j].len() as u64);
+                for &b in names[j].as_slice() {
+                    out.push(b);
+                }
+                j = j.saturating_add(1);
+            }
+        }
+        Err(r) => {
+            out.push(b'R');
+            out.push(r.reason);
+            push_u64(&mut out, r.at as u64);
+        }
+    }
+    out
+}
+
+/// The allowlist: names separated by newlines.
+fn allow_list(bytes: &[u8]) -> Vec<Vec<u8>>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut list = Vec::new();
+    let mut current = Vec::new();
+    for &b in bytes {
+        if b == b'\n' {
+            if current.len() > 0 {
+                list.push(current);
+                current = Vec::new();
+            }
+        } else {
+            current.push(b);
+        }
+    }
+    if current.len() > 0 {
+        list.push(current);
+    }
+    list
+}
+
+/// Reads an 8-byte little-endian length.
+fn read_length(bytes: &[u8]) -> Option<usize>
+    spec { λ run. limited_to (λ _ _. maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    if bytes.len() < 8 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut k: usize = 8;
+    while k > 0 {
+        k -= 1;
+        value = match value.checked_mul(256) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match value.checked_add(bytes[k] as u64) {
+            Some(v) => v,
+            None => return None,
+        };
+    }
+    Some(value as usize)
+}
+
+/// Reads all of standard input.
+#[unconfined]
+#[partial]
+fn read_all() -> Result<Vec<u8>, Errno>
+    spec { λ run. limited_to (λ _. call_named "read" ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 16384];
+    loop {
+        let count = io::read(INPUT, &mut buffer)?;
+        if count == 0 {
+            return Ok(request);
+        }
+        let (got, _) = buffer.split_at(count);
+        for &b in got {
+            request.push(b);
+        }
+    }
+}
+
+/// Writes all of `bytes` to standard output; a write may take only some of them.
+#[unconfined]
+#[partial]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    spec { λ run. limited_to (λ _ _. call_on "write" 1) this-clauses run }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+#[partial]
+fn main() -> u8
+    spec { λ run. limited_to (λ _. call_named "read" ∪ call_on "write" 1 ∪ maps_pages ∪ unmaps_pages ∪ futexes ∪ runs_out_of_heap) this-clauses run }
+{
+    let input = match read_all() {
+        Ok(bytes) => bytes,
+        Err(_) => return 2,
+    };
+    let mut rest = input.as_slice();
+    let mut allow: Vec<Vec<u8>> = Vec::new();
+    let mut have_allow = false;
+    while rest.len() > 0 {
+        if rest.len() < 8 {
+            if write_all(&[b'B']).is_err() {
+                return 2;
+            }
+            return 1;
+        }
+        let (header, body) = rest.split_at(8);
+        let Some(len) = read_length(header) else {
+            return 1;
+        };
+        if len > body.len() {
+            if write_all(&[b'B']).is_err() {
+                return 2;
+            }
+            return 1;
+        }
+        let (record, body) = body.split_at(len);
+        if have_allow {
+            let reply = reply_to(record, &allow);
+            if write_all(reply.as_slice()).is_err() {
+                return 2;
+            }
+        } else {
+            allow = allow_list(record);
+            have_allow = true;
+        }
+        rest = body;
+    }
+    0
+}
