@@ -1,0 +1,56 @@
+name: tests
+
+on:
+  push:
+    branches: [main, client]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sudo apt-get install -y -q strace > /dev/null
+      - name: The quickstart, as the README gives it
+        run: python -m rattle_agents demo
+      - name: The files are the recorded ones
+        run: python -m rattle_agents verify
+      - name: Tests
+        run: |
+          pip install -q pytest
+          python -m pytest -q -rs
+      - name: The system calls, seen with strace
+        run: python scripts/system_calls.py
+
+  references:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -q transformers jinja2
+      - run: python scripts/fetch_race_data.py tokenizer
+      - name: Every program against an independent reference
+        run: python scripts/reference_checks.py --huggingface --seed ${{ github.run_number }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-checks
+          path: work/reference_checks/*.txt
