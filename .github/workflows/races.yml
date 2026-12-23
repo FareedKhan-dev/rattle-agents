@@ -1,0 +1,52 @@
+name: races
+
+# Runs races again on a GitHub machine, by hand. Its processors are shared, so read the times as rough ones.
+
+on:
+  workflow_dispatch:
+    inputs:
+      names:
+        description: "Races to run, with spaces between them (scripts/race.py list). Empty runs all of them."
+        default: ""
+      quick:
+        description: "Only a short run of each"
+        type: boolean
+        default: true
+      rustc:
+        description: "Also compare Rattle's compiler with rustc"
+        type: boolean
+        default: false
+  push:
+    branches: [races]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NAMES: ${{ inputs.names }}
+      QUICK: ${{ inputs.quick && '--quick' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python scripts/race.py setup $NAMES
+      - run: python scripts/race.py run $QUICK $NAMES
+      - if: inputs.rustc || github.event_name == 'push'
+        run: scripts/compare_with_rustc.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: races
+          path: |
+            work/races/
+            !work/races/*.req
+            !work/races/*.exp

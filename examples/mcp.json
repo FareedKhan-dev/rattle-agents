@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "/path/to/rattle-agents/rattle_agents/bin/file_server",
+      "args": ["/path/to/your/project"]
+    }
+  }
+}

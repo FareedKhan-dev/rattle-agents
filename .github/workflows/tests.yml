@@ -29,13 +29,19 @@ jobs:
       - name: The quickstart, as the README gives it
         run: python -m rattle_agents demo
       - name: The files are the recorded ones
+        if: ${{ !cancelled() }}
         run: python -m rattle_agents verify
       - name: Tests
+        if: ${{ !cancelled() }}
         run: |
           pip install -q pytest
           python -m pytest -q -rs
       - name: The system calls, seen with strace
+        if: ${{ !cancelled() }}
         run: python scripts/system_calls.py
+      - name: One turn of an agent
+        if: ${{ !cancelled() }}
+        run: python examples/one_turn.py
 
   references:
     runs-on: ubuntu-24.04

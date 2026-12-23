@@ -1,0 +1,12 @@
+# The rivals and what their races need, at the versions that were raced (results/versions.txt)
+bashlex==0.18
+bm25s==0.3.17
+jinja2==3.1.6
+langchain==1.7.1
+langchain-core==1.9.6
+llguidance==1.11.0
+numpy==2.5.5
+tokenizers==0.23.3
+trafilatura==2.4.0
+transformers==5.27.1
+xgrammar==0.2.9
