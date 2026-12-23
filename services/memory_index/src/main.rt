@@ -9,10 +9,10 @@
 //! from 0x80 up (UTF-8 kept whole); every other byte separates words.
 //!
 //! What the verdict claims:
-//! - every line gets an answer and nothing panics, under any schedule of the workers that share the index;
+//! - nothing panics, on any line and under any schedule of the workers that share the index;
 //! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
 //!   opened. `main`'s own setup calls (and getrandom for the map's seed) are stated, not proved.
-//! That a query's top k equal a brute-force ranking with the same scores is tested, not proved.
+//! Tested, not proved: every line gets an answer, and a query's top k equal a brute-force ranking.
 //!
 //! The protocol, one request per line over TCP on 127.0.0.1:
 //!   `A text`        adds a memory: `I id` (ids count from 0), or `F` when MAX_MEMORIES are held

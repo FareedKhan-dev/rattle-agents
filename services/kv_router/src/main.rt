@@ -8,9 +8,9 @@
 //! hash is a decimal number below 10^19 (the client keeps 63 bits).
 //!
 //! What the verdict claims:
-//! - every line gets an answer and nothing panics, under any schedule of the workers that share the table;
-//! - the replica given is always one of the configured ones (the table is emptied before an insert would pass
-//!   MAX_ENTRIES hashes; that bound is tested, not proved);
+//! - nothing panics, on any line and under any schedule of the workers that share the table;
+//! - tested, not proved: every line gets an answer, the replica given is always one of the configured ones, and
+//!   the table is emptied before an insert would pass MAX_ENTRIES hashes;
 //! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
 //!   opened. `main`'s own setup calls (and getrandom for the map's seed) are stated, not proved.
 //!

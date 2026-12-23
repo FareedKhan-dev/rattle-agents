@@ -5,7 +5,7 @@
 //! a search tool), so nothing it does can start a program.
 //!
 //! What the verdict claims:
-//! - every line gets an answer and nothing panics;
+//! - nothing panics, on any line (that every line gets an answer is tested);
 //! - each worker's whole loop makes only socket and heap calls: accept4, read, sendto and close with the agents,
 //!   socket, connect and setsockopt (the read timeout) with the tool servers. No file is opened and no program is
 //!   started. `main`'s own setup calls are stated, not proved.

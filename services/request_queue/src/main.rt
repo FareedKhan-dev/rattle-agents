@@ -6,7 +6,7 @@
 //! - inside the queue no request is lost: every request ever accepted is waiting, running, done or cancelled
 //!   (`Queue`'s invariant, kept for every value the program holds, under any schedule of the workers that share
 //!   the queue behind one lock), and each step moves one request from one state to the next;
-//! - every line gets an answer and nothing panics;
+//! - nothing panics, on any line (that every line gets an answer is tested);
 //! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
 //!   opened. `main`'s own setup calls are stated, not proved.
 //!

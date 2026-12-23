@@ -12,6 +12,7 @@ Times depend on the machine, so compare the ratios. Counts such as lost messages
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import shlex
 import shutil
@@ -105,7 +106,7 @@ RACES = {
     "memory_index": Race("SQLite's full-text search and bm25s 0.3.17", ("python",), [
         ("memory_index.json", "{py} bench/memory_index/race_index.py {bin} --out {out}")],
         "--sizes 10000 --pairs 50 --bm25s-pairs 2"),
-    "checkpoint_store": Race("JSON and a rename, SQLite, and the same steps in Python", ("python", "lazyfs"), [
+    "checkpoint_store": Race("a rename with no sync, a rename with one sync, and the same steps in Python", ("python", "lazyfs"), [
         ("checkpoint_store_saves.json", "{py} oracle/lazyfs/race_store.py saves --rattle {bin} --out {out}"),
         ("checkpoint_store_cuts.json", "{py} oracle/lazyfs/race_store.py cuts --rattle {bin} --jobs {jobs} --out {out}")],
         "--trials 40 --runs 20"),
@@ -121,7 +122,14 @@ def sh(script: str) -> None:
     subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=ROOT, check=True)
 
 
+@functools.lru_cache(maxsize=1)
+def fresh_package_lists() -> None:
+    """A machine that was set up a while ago asks for package files that the mirrors no longer have."""
+    sh("sudo apt-get update -q > /dev/null")
+
+
 def apt(*packages: str) -> None:
+    fresh_package_lists()
     sh("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q " + " ".join(packages) + " > /dev/null")
 
 

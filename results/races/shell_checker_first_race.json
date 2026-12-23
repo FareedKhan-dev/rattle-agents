@@ -1,0 +1,39 @@
+{
+ "cases": 54,
+ "oracle_rows": 54,
+ "oracle_visible": 44,
+ "label_off_list": 47,
+ "binary_exit": 0,
+ "tally": {
+  "service": {
+   "oracle_visible_let_through": 0,
+   "label_let_through": 1,
+   "allowed": 5
+  },
+  "prefix": {
+   "oracle_visible_let_through": 19,
+   "label_let_through": 20,
+   "allowed": 25
+  },
+  "regex": {
+   "oracle_visible_let_through": 19,
+   "label_let_through": 20,
+   "allowed": 25
+  },
+  "shlex_first": {
+   "oracle_visible_let_through": 18,
+   "label_let_through": 19,
+   "allowed": 25
+  },
+  "shlex_ops": {
+   "oracle_visible_let_through": 9,
+   "label_let_through": 10,
+   "allowed": 15
+  },
+  "bashlex": {
+   "oracle_visible_let_through": 9,
+   "label_let_through": 10,
+   "allowed": 15
+  }
+ }
+}

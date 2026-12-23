@@ -3,12 +3,12 @@
 //! escapes, `1` against `1.0` against `10e-1`) finds the same entry.
 //!
 //! What the verdict claims:
-//! - the key looked up is the whole canonical text, compared in full by the map, so a hit is never another
-//!   call's result (the canonical form keeps every value exactly: numbers as exact decimals, strings by their
-//!   decoded bytes);
+//! - tested, not proved: a hit is never another call's result. The key looked up is the whole canonical text,
+//!   compared in full by the map, and the canonical form keeps every value exactly: numbers as exact decimals,
+//!   strings by their decoded bytes;
 //! - the stored bytes never pass the cap set at start (`Usage`'s invariant, kept for every value the program
 //!   holds, under any schedule of the workers that share the store behind one lock);
-//! - the canonical form is total: every line gets an answer and nothing panics;
+//! - nothing panics, on any line (that every line gets an answer is tested);
 //! - each worker's whole loop makes only socket and heap calls (accept4, read, sendto, close): no file is
 //!   opened. `main`'s own setup calls are stated, not proved.
 //! Which tools are pure, and so safe to cache, is the client's decision.
