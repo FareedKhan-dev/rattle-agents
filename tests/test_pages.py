@@ -40,6 +40,13 @@ def test_an_example_prints_what_the_page_shows(page, tmp_path):
         assert (done.returncode, done.stdout) == (0, shown), done.stderr[-1000:]
 
 
+@pytest.mark.programs
+@pytest.mark.parametrize("command", [("-m", "rattle_agents", "demo"), ("examples/one_turn.py",)], ids=("demo", "one turn"))
+def test_the_readme_shows_what_these_commands_print(command):
+    done = subprocess.run([sys.executable, *command], cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert done.stdout and f"```text\n{done.stdout}```" in (ROOT / "README.md").read_text(encoding="utf-8"), done.stderr[-1000:]
+
+
 def test_the_programs_are_the_ones_built_with_their_proofs():
     built = {program: (code, digest) for program, _, code, digest in table("results/builds/builds.tsv")}
     assert built == {p: ("0", hashlib.sha256((_run.HERE / "bin" / p).read_bytes()).hexdigest()) for p in _run.PROGRAMS}

@@ -21,7 +21,12 @@ for turn in range(1, 7):
 ```
 
 ```text
-(this output comes from the next run)
+1 539 bytes, the same start
+2 1027 bytes, the same start
+3 1515 bytes, the same start
+4 878 bytes, a new start
+5 1366 bytes, the same start
+6 1854 bytes, the same start
 ```
 
 The budget counts bytes, not tokens, and the model no longer sees all of an old tool output.

@@ -23,7 +23,8 @@ with FileServer(tempfile.mkdtemp()) as files:
 ```
 
 ```text
-(this output comes from the next run)
+ship on Tuesday
+Error: the path leaves the workspace
 ```
 
 That the kernel keeps every path inside is tested, not proved. It needs Linux 5.6 or newer.

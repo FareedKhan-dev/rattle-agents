@@ -27,7 +27,8 @@ for call in StreamParser().calls(model()):
 ```
 
 ```text
-(this output comes from the next run)
+read {'path': 'README.md'}
+the model is still writing
 ```
 
 It reads the call format of Qwen3.5. Another format needs its own parser.

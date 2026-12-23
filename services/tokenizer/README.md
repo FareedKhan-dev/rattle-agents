@@ -21,7 +21,12 @@ with Tokenizer() as tokenizer:
 ```
 
 ```text
-(this output comes from the next run)
+[9419, 11, 12636]
+6 ids stand, 4 are new
+<|im_start|>user
+Hello<|im_end|>
+<|im_start|>assistant
+Hi
 ```
 
 It is the tokenizer of Qwen3.5. Another model needs its own table and its own rules for splitting a text.

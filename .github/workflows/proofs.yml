@@ -7,7 +7,7 @@ name: proofs
 on:
   workflow_dispatch:
   push:
-    branches: [main, proofs]
+    branches: [main]
     paths:
       - "services/**"
       - "crates/**"

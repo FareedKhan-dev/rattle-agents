@@ -19,7 +19,8 @@ with MessageBus(channels=2) as bus, MessageBus.connect(bus.port) as reader:
 ```
 
 ```text
-(this output comes from the next run)
+1 code done
+2 tests done
 ```
 
 It keeps nothing on disk, and a full bus refuses new messages.

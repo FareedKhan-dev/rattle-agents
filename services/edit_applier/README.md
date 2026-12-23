@@ -19,7 +19,11 @@ for old in ("timeout", " = "):
 ```
 
 ```text
-(this output comes from the next run)
+port = 443
+host = local
+
+not found
+found in more than one place
 ```
 
 It returns the new text and never touches a file, so saving it is your part.

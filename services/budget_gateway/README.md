@@ -19,7 +19,9 @@ with SpendingGateway(caps=[100, 80, 100]) as gateway:     # the whole gateway, k
 ```
 
 ```text
-(this output comes from the next run)
+another 60: None
+charged: 25
+Budget(cap=80, spent=25, reserved=0)
 ```
 
 It charges at most what was reserved. Reserve the most that a call can cost, or the real bill can pass the cap.

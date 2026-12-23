@@ -33,7 +33,8 @@ with Dispatcher() as tools:
 ```
 
 ```text
-(this output comes from the next run)
+{'id': 'edit', 'reply': 'done with edit a.py'}
+{'id': 'read', 'reply': 'done with read a.py'}
 ```
 
 It works in rounds, so it stays above the shortest possible time, 25.82 seconds.

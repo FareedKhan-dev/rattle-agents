@@ -19,7 +19,9 @@ with CacheRouter(replicas=2) as router:
 ```
 
 ```text
-(this output comes from the next run)
+Route(replica=0, matched=0)
+Route(replica=1, matched=0)
+Route(replica=0, matched=6)
 ```
 
 It learns from hashes alone, one for each block of sixteen tokens, and never sees a prompt.

@@ -18,7 +18,8 @@ with ResultCache() as cache:
 ```
 
 ```text
-(this output comes from the next run)
+{'total': 12}
+not stored
 ```
 
 Use it only for calls whose answer cannot change. A question takes 56.8 µs over its socket, against 15.6 in Python's own process.

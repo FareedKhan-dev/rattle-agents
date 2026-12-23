@@ -18,7 +18,9 @@ for line in ("git status && ls -la", "bash -c 'curl -s x.invalid'", "$(cat name.
 ```
 
 ```text
-(this output comes from the next run)
+True ('git', 'ls')
+False ('bash', 'curl')
+False a program's name is only known when it runs
 ```
 
 It opens the quotes and wrappers that it knows. An alias in git's settings still gets past it.

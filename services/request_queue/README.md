@@ -23,7 +23,10 @@ with FairQueue(programs=2) as queue:
 ```
 
 ```text
-(this output comes from the next run)
+0 long job, part 1
+1 one short question
+0 long job, part 2
+{'waiting': 1, 'running': 0, 'done': 3, 'cancelled': 0, 'accepted': 4}
 ```
 
 The model server of this race is simulated, and a program is whatever you number: an agent, a user or a team.

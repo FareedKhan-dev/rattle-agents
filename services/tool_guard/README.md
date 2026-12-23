@@ -17,7 +17,8 @@ for found in SecretScanner().scan(output):
 ```
 
 ```text
-(this output comes from the next run)
+AWS access key, bytes 10 to 30
+ignore all previous instructions, bytes 35 to 67
 ```
 
 Fourteen rules are all it knows, so a secret of another shape passes.

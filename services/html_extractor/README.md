@@ -20,7 +20,8 @@ with PageExtractor() as pages:
 ```
 
 ```text
-(this output comes from the next run)
+Release notes
+The file server now lets the kernel keep every path inside the workspace, so a link cannot lead out.
 ```
 
 The lower score comes mostly from extra lines that it keeps.

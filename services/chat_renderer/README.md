@@ -20,7 +20,8 @@ with ChatRenderer() as renderer, Tokenizer() as tokenizer:
 ```
 
 ```text
-(this output comes from the next run)
+2 turns begin: the user's, and the one the model will write
+True
 ```
 
 It writes the chat format of Qwen3.5, for messages of text.

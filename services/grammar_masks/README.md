@@ -19,7 +19,8 @@ with GrammarMasks(tools) as masks, Tokenizer() as tokenizer:
 ```
 
 ```text
-(this output comes from the next run)
+['-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+False
 ```
 
 Parameters are strings, integers, booleans or one of a list of words, in the format of Qwen3.5.

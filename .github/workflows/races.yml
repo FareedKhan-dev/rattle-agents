@@ -16,8 +16,6 @@ on:
         description: "Also compare Rattle's compiler with rustc"
         type: boolean
         default: false
-  push:
-    branches: [races]
 
 permissions:
   contents: read

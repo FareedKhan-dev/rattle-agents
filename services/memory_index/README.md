@@ -20,7 +20,8 @@ with KeywordMemory() as memory:
 ```
 
 ```text
-(this output comes from the next run)
+32096 the staging server listens on port 8080
+11165 the staging database is read only
 ```
 
 It matches words, not meanings, and it keeps nothing on disk.

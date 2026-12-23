@@ -21,7 +21,8 @@ print(store.load())
 ```
 
 ```text
-(this output comes from the next run)
+None
+b'{"turn": 2}'
 ```
 
 What a disk keeps is tested with a simulator, LazyFS, which cannot test the last sync.
